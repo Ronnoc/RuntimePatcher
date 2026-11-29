@@ -1,17 +1,15 @@
-"""FEFW NRO bootstrap builder (experimental `--loader nro`).
+"""FEFW NRO bootstrap builder (`--loader nro`).
 
 Produces
-  * exefs/subsdk9: a small NSO holding nx/boot (dispatcher + freestanding C loader + hook stubs). The loader maps the
-    static modules back to back (rtld, main, subsdk0..8, subsdk9, sdk), so subsdk9 sits at a fixed distance from main
-    (game profile `layout.subsdk9`) and main reaches it with plain `b` instructions, and
-  * an IPS32 patch for the game's `main` that rewrites the PLT entries of nn::fs::{OpenFile, ReadFile, ReadFile(size_t*), GetFileSize, CloseFile}
-    to `b fefw_boot_stub_N`.
+  * exefs/subsdk9: a small, layout-independent NSO holding nx/boot (dispatcher + freestanding C loader).
+    Its DT_INIT (fefw_boot_init) locates `main` via svcQueryMemory and writes the dispatch entry points into
+    a 16-byte slot in main's .bss tail. Neither main nor subsdk9 assumes a fixed distance between them, so
+    extra subsdk3..8 modules cannot break boot.
+  * an IPS32 patch for the game's `main` that places tiny local stubs in main's .text tail padding and
+    redirects nn::fs / nn::hid PLT entries and mid-function hook sites to those stubs (all branches stay
+    inside `main`).
 The first OpenFile after the romfs is mounted loads romfs:/fefw/runtime_patcher.nro through nn::ro; from then on
 the stubs forward to the NRO's fefw_fs_* hooks (looked up statelessly with nn::ro::LookupSymbol).
-
-Besides nn::fs it also redirects nn::hid::GetNpadState (per-frame tick + input injection for plugins) and places
-mid-function hooks (game profile `mid_hooks`: one instruction in main replaced by `b fefw_boot_mid_N`, which calls the NRO
-export with a register context, then runs the displaced instruction and resumes).
 """
 import argparse
 import os
@@ -133,7 +131,27 @@ def analyze_main(main_path, mid_hooks):
     malloc = next((v for n, d, v, _i in nso_tool.dynamic_symbols(img) if d and n == "malloc"), None)
     if malloc is None:
         raise SystemExit("[!] main does not export malloc")
-    return {"build_id": build_id, "text_size": text_size, "ro_va": ro_va, "got": got, "plt": plt, "malloc": malloc}
+    data_va, data_size, bss_size = struct.unpack_from("<III", raw, 0x34)
+    mod0 = struct.unpack_from("<I", img, 4)[0]
+    if img[mod0:mod0 + 4] != b"MOD0":
+        raise SystemExit(f"[!] main: invalid MOD0 header at 0x{mod0:x}")
+    bss_end = mod0 + struct.unpack_from("<i", img, mod0 + 12)[0]
+    text_pages = (text_size + 0xFFF) & ~0xFFF
+    rw_end = (data_va + data_size + bss_size + 0xFFF) & ~0xFFF
+    slot_va = (bss_end + 0xF) & ~0xF
+    if slot_va + 16 > rw_end:
+        raise SystemExit(f"[!] main: no 16-byte .bss tail slot (bss_end=0x{bss_end:x}, rw_end=0x{rw_end:x})")
+    return {
+        "build_id": build_id,
+        "text_size": text_size,
+        "text_pages": text_pages,
+        "ro_va": ro_va,
+        "mod0": mod0,
+        "slot_va": slot_va,
+        "got": got,
+        "plt": plt,
+        "malloc": malloc,
+    }
 
 
 def _nso_extent(path):
@@ -181,10 +199,55 @@ def _elf_rel_types(obj_path):
     return types
 
 
+def _enc_b(src, dst, link=False):
+    delta = dst - src
+    if not -0x8000000 <= delta < 0x8000000 or (delta & 3):
+        raise SystemExit(f"[!] branch 0x{src:x} -> 0x{dst:x} out of range")
+    return (0x94000000 if link else 0x14000000) | ((delta >> 2) & 0x3FFFFFF)
+
+
+def _enc_adrp(pc, target, rd):
+    imm = (target >> 12) - (pc >> 12)
+    if not -(1 << 20) <= imm < (1 << 20):
+        raise SystemExit(f"[!] adrp 0x{pc:x} -> 0x{target:x} out of range")
+    return 0x90000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5) | rd
+
+
+def _enc_adr(pc, target, rd):
+    imm = target - pc
+    if not -(1 << 20) <= imm < (1 << 20):
+        raise SystemExit(f"[!] adr 0x{pc:x} -> 0x{target:x} out of range")
+    return 0x10000000 | ((imm & 3) << 29) | (((imm >> 2) & 0x7FFFF) << 5) | rd
+
+
+def _enc_cbz(rt, pc, target):
+    delta = target - pc
+    if not -(1 << 20) <= delta < (1 << 20) or (delta & 3):
+        raise SystemExit(f"[!] cbz 0x{pc:x} -> 0x{target:x} out of range")
+    return 0xB4000000 | (((delta >> 2) & 0x7FFFF) << 5) | rt
+
+
+def _enc_ldr_u64(rn, rt, imm):
+    if (imm & 7) or not 0 <= imm < 32768:
+        raise SystemExit(f"[!] ldr_u64 invalid offset 0x{imm:x}")
+    return 0xF9400000 | (((imm >> 3) & 0xFFF) << 10) | (rn << 5) | rt
+
+
+def _enc_add_imm(rn, rd, imm12):
+    if not 0 <= imm12 < 4096:
+        raise SystemExit(f"[!] add_imm invalid offset 0x{imm12:x}")
+    return 0x91000000 | ((imm12 & 0xFFF) << 10) | (rn << 5) | rd
+
+
+def _enc_movz_x(rd, imm16):
+    return 0xD2800000 | ((imm16 & 0xFFFF) << 5) | rd
+
+
+def _enc_br(rn):
+    return 0xD61F0000 | (rn << 5)
+
+
 def build(nx_dir, out_dir, profile, clang, lld, mount="Contents"):
-    llvm_bin = os.path.dirname(clang)
-    exe = ".exe" if os.name == "nt" else ""
-    nm = os.path.join(llvm_bin, "llvm-nm" + exe)
     boot_dir = os.path.join(nx_dir, "boot")
     os.makedirs(out_dir, exist_ok=True)
 
@@ -192,14 +255,82 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents"):
     syms_off = profile["sdk"]["syms"]
     offs = {macro: syms_off[name] for macro, name in SDK_SYMS.items()}
     mid_hooks = profile["mid_hooks"]
-    sub9 = profile.get("layout", {}).get("subsdk9")
-    if sub9 is None:
-        raise SystemExit("[!] game profile has no layout.subsdk9; rebuild it from the game exefs (--game-exefs + --hooks)")
+    for key in ("mod0", "text_pages", "slot_va"):
+        if key not in m:
+            raise SystemExit(f"[!] game profile missing main.{key}; rebuild it from the game exefs (--game-exefs + --hooks)")
+
+    cave_va = (m["text_size"] + 3) & ~3
+    cave_end = m["text_pages"]
+    slot_va = m["slot_va"]
+    cave = []
+
+    def emit(word):
+        va = cave_va + len(cave) * 4
+        cave.append(word)
+        return va
+
+    # 1. Local PLT stubs + original PLT copies in main's .text tail (zero cross-module branches).
+    plt_stub_vas = []
+    orig_plt_vas = []
+    for i, name in enumerate(PLT_IMPORTS):
+        stub_va = cave_va + len(cave) * 4
+        orig_va = stub_va + 6 * 4
+        got_va = m["got"][name]
+        plt_stub_vas.append(stub_va)
+        orig_plt_vas.append(orig_va)
+        emit(_enc_adrp(stub_va + 0x00, slot_va, 16))
+        emit(_enc_ldr_u64(16, 16, slot_va & 0xFFF))
+        emit(_enc_cbz(16, stub_va + 0x08, orig_va))
+        emit(_enc_movz_x(9, i))
+        emit(_enc_adr(stub_va + 0x10, orig_va, 10))
+        emit(_enc_br(16))
+        # Exact copy of main's original PLT entry (handles lazy binding + subsdk9-absent fallback).
+        emit(_enc_adrp(orig_va + 0x00, got_va, 16))
+        emit(_enc_ldr_u64(16, 17, got_va & 0xFFF))
+        emit(_enc_add_imm(16, 16, got_va & 0xFFF))
+        emit(_enc_br(17))
+
+    # 2. Shared mid-hook trampoline: jumps to subsdk9::fefw_boot_mid_common via slot[1], or no-ops if 0.
+    mid_tramp_va = cave_va + len(cave) * 4
+    emit(_enc_adrp(mid_tramp_va + 0x00, slot_va, 1))
+    emit(_enc_ldr_u64(1, 1, (slot_va + 8) & 0xFFF))
+    emit(_enc_cbz(1, mid_tramp_va + 0x08, mid_tramp_va + 0x10))
+    emit(_enc_br(1))
+    emit(0xA94007E0)  # ldp x0, x1, [sp, #0x00]
+    emit(0xD65F03C0)  # ret
+
+    # 3. Per-site mid-hook stubs: save x0/x1/x30, call shared trampoline, run displaced insn, resume at va+4.
+    mid_stub_vas = []
+    for k, (_name, va, insn) in enumerate(mid_hooks):
+        stub_va = cave_va + len(cave) * 4
+        mid_stub_vas.append(stub_va)
+        emit(0xA9B007E0)  # stp x0, x1, [sp, #-0x100]!
+        emit(0xF9007BFE)  # str x30, [sp, #0xf0]
+        emit(_enc_movz_x(0, len(PLT_HOOKS) + k))
+        emit(_enc_b(stub_va + 0x0C, mid_tramp_va, link=True))
+        emit(0xF9407BFE)  # ldr x30, [sp, #0xf0]
+        emit(0x910403FF)  # add sp, sp, #0x100
+        emit(insn)
+        emit(_enc_b(stub_va + 0x1C, va + 4))
+
+    cave_bytes = struct.pack(f"<{len(cave)}I", *cave)
+    if cave_va + len(cave_bytes) > cave_end:
+        raise SystemExit(
+            f"[!] main .text tail cave overflow: need 0x{len(cave_bytes):x} bytes at 0x{cave_va:x}, "
+            f"available 0x{cave_end - cave_va:x} bytes ({len(mid_hooks)} mid hooks)"
+        )
 
     with open(os.path.join(out_dir, "boot_config.h"), "w", encoding="utf-8") as f:
         f.write("// Generated by tools/nro_bootstrap.py. Do not edit.\n#pragma once\n")
         for k, v in offs.items():
             f.write(f"#define {k} 0x{v:x}ul\n")
+        f.write(f"#define MAIN_MOD0 0x{m['mod0']:x}u\n")
+        f.write(f"#define MAIN_TEXT_PAGES 0x{m['text_pages']:x}ul\n")
+        f.write(f"#define MAIN_BOOT_SLOT 0x{slot_va:x}ul\n")
+        f.write(f"#define MAIN_GOT_0 0x{m['got'][PLT_IMPORTS[0]]:x}ul\n")
+        f.write(f"#define MAIN_MALLOC_VA 0x{m['malloc']:x}ul\n")
+        for idx in (0, 1, 3, 4):
+            f.write(f"#define MAIN_ORIG_{idx}_VA 0x{orig_plt_vas[idx]:x}ul\n")
         f.write(f'#define FEFW_MOUNT "{mount}"\n')
         f.write(f'#define FEFW_NRO_PATH "{mount}:/fefw/runtime_patcher.nro"\n')
         f.write(f'#define FEFW_NRR_PATH "{mount}:/fefw/runtime_patcher.nrr"\n')
@@ -209,13 +340,6 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents"):
         f.write(f"#define FEFW_PLT_HOOK_COUNT {len(PLT_HOOKS)}ul\n#define FEFW_MID_HOOK_COUNT {len(mid_hooks)}ul\n")
         f.write("#define FEFW_HOOK_NAME_CASES \\\n")
         f.write("".join(f'    case {i}: return "{exp}"; \\\n' for i, (_, exp) in enumerate(PLT_HOOKS)) + "\n")
-
-    with open(os.path.join(out_dir, "boot_hooks.inc"), "w", encoding="utf-8") as f:
-        f.write("// Generated by tools/nro_bootstrap.py. Do not edit.\n")
-        f.write("".join(f"    STUB {i}\n" for i in range(len(PLT_HOOKS))))
-        f.write("".join(f"    ORIG {i}\n" for i in range(len(PLT_HOOKS))))
-        for k, (_name, _va, insn) in enumerate(mid_hooks):
-            f.write(f"    MID {k}, {len(PLT_HOOKS) + k}, 0x{insn:08x}\n")
 
     flags = ["--target=aarch64-none-elf", "-march=armv8-a", "-Os", "-g0", "-ffreestanding", "-fno-builtin",
              "-fno-pic", "-mcmodel=small", "-mgeneral-regs-only", "-fno-stack-protector", "-fno-unwind-tables",
@@ -231,47 +355,25 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents"):
             raise SystemExit(f"[!] {src}: absolute relocations {sorted(bad)} are not allowed in the bootstrap")
         objs.append(obj)
 
-    # subsdk9 is linked at 0 (module-relative); main lies `sub9` bytes before it, so every address inside main is
-    # defined relative to the module start and reached PC-relatively (adrp / b), which needs no relocation.
-    def in_main(va):
-        return f"__module_start - 0x{sub9:x} + 0x{va:x}"
-    syms_ld = os.path.join(out_dir, "boot_syms.ld")
-    with open(syms_ld, "w", encoding="utf-8") as f:
-        f.write("/* Generated by tools/nro_bootstrap.py. Do not edit. */\n")
-        f.write(f"fefw_main_malloc = {in_main(m['malloc'])};\n")
-        for i, name in enumerate(PLT_IMPORTS):
-            f.write(f"fefw_got_{i} = {in_main(m['got'][name])};\n")
-        for k, (_name, va, _insn) in enumerate(mid_hooks):
-            f.write(f"fefw_mid_ret_{k} = {in_main(va + 4)};\n")
     vscript = os.path.join(out_dir, "boot_exports.map")
     with open(vscript, "w", encoding="utf-8") as f:
         f.write("{\n  global:\n    " + BOOT_MARKER + ";\n  local: *;\n};\n")
     elf = os.path.join(out_dir, "subsdk9.elf")
     p = subprocess.run([lld, "-shared", "-T", os.path.join(nx_dir, "link.ld"), "--version-script", vscript,
-                        "--hash-style=sysv", "-z", "now", "-z", "noexecstack", "-z", "max-page-size=0x1000",
-                        "-Bsymbolic", "-soname", "subsdk9", "-o", elf] + objs + [syms_ld],
+                        "--init=fefw_boot_init", "--hash-style=sysv", "-z", "now", "-z", "noexecstack",
+                        "-z", "max-page-size=0x1000", "-Bsymbolic", "-soname", "subsdk9", "-o", elf] + objs,
                        capture_output=True, text=True)
     if p.returncode != 0:
         raise SystemExit(f"[!] bootstrap link failed:\n{p.stdout}{p.stderr}")
     nso_path = os.path.join(out_dir, "subsdk9")
     nso_tool.cmd_elf2nso(argparse.Namespace(elf=elf, out=nso_path))
 
-    syms = {}
-    for line in subprocess.run([nm, elf], capture_output=True, text=True, check=True).stdout.splitlines():
-        parts = line.split()
-        if len(parts) == 3:
-            syms[parts[2]] = int(parts[0], 16)
-
-    def branch(src, dst):
-        if not -0x8000000 <= dst - src < 0x8000000:
-            raise SystemExit(f"[!] main+0x{src:x} cannot branch to subsdk9 (main+0x{dst:x}): out of b range")
-        return struct.pack("<I", 0x14000000 | (((dst - src) >> 2) & 0x3FFFFFF))
-
     records = []
     for i, name in enumerate(PLT_IMPORTS):
-        records.append((m["plt"][name], branch(m["plt"][name], sub9 + syms[f"fefw_boot_stub_{i}"])))
+        records.append((m["plt"][name], struct.pack("<I", _enc_b(m["plt"][name], plt_stub_vas[i]))))
     for k, (_name, va, _insn) in enumerate(mid_hooks):
-        records.append((va, branch(va, sub9 + syms[f"fefw_boot_mid_{k}"])))
+        records.append((va, struct.pack("<I", _enc_b(va, mid_stub_vas[k]))))
+    records.append((cave_va, cave_bytes))
 
     ips = bytearray(b"IPS32")
     for va, data in records:
@@ -279,7 +381,8 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents"):
             chunk = data[k:k + 0xFFFF]
             ips += struct.pack(">IH", va + 0x100 + k, len(chunk)) + chunk
     ips += b"EEOF"
-    print(f"[+] NRO bootstrap: subsdk9 at main+0x{sub9:x}, {len(PLT_IMPORTS)} PLT redirects, {len(mid_hooks)} mid hooks")
+    print(f"[+] NRO bootstrap: layout-independent (main cave 0x{cave_va:x}+0x{len(cave_bytes):x}/0x{cave_end - cave_va:x}, "
+          f"slot 0x{slot_va:x}), {len(PLT_IMPORTS)} PLT redirects, {len(mid_hooks)} mid hooks")
     return m["build_id"], bytes(ips), records, nso_path
 
 

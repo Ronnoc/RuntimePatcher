@@ -22,16 +22,19 @@ rtld ── main* ── subsdk0..3 ── subsdk9 ── sdk   (* main patched 
                                   └─ nn::ro loads romfs:/fefw/runtime_patcher.nro after boot
 ```
 
-1. The IPS rewrites main's PLT entries for `nn::fs::{OpenFile, ReadFile, ReadFile(size_t*), GetFileSize,
-   CloseFile}` to `b fefw_boot_stub_N`, and places `nx/boot` (asm dispatcher + freestanding C loader) in
-   main's unused `.text` tail.
-2. Each call asks `nn::ro::LookupSymbol("fefw_fs_*")`. Not found -> it runs an exact copy of the original
-   PLT entry. main uses **lazy binding** (GOT slots point at PLT0 until first use), so never jump to the GOT
-   value directly.
-3. Once main's OpenFile GOT slot is bound, the first `OpenFile` on `Contents:` reads `runtime_patcher.nro` +
+1. The IPS places tiny local stubs in main's unused `.text` tail and rewrites main's PLT entries (`nn::fs`,
+   `nn::hid`) and mid-hook sites to branch into those stubs (every branch stays inside `main`).
+2. `exefs/subsdk9` (`nx/boot`) registers a `DT_INIT` constructor (`fefw_boot_init`) that locates `main` via
+   `svcQueryMemory` and writes its dispatch entry points into a 16-byte slot in main's `.bss` tail. Because
+   neither `main` nor `subsdk9` assumes a fixed distance between them, players can boot with or without
+   third-party `subsdk3..8` modules installed.
+3. Each call checks `fefw_hook_cache` (or asks `nn::ro::LookupSymbol("fefw_fs_*")`). Not found (or `subsdk9`
+   absent) -> it runs an exact copy of the original PLT entry. main uses **lazy binding** (GOT slots point at
+   PLT0 until first use), so never jump to the GOT value directly.
+4. Once main's OpenFile GOT slot is bound, the first `OpenFile` on `Contents:` reads `runtime_patcher.nro` +
    `runtime_patcher.nrr` and calls `nn::ro::Initialize / RegisterModuleInfo / LoadModule`. From then on every
    stub forwards to the NRO's `fefw_fs_*` hooks.
-4. The NRO imports the real `nn::fs` functions normally (bound by `nn::ro` at load), so it needs no symbol
+5. The NRO imports the real `nn::fs` functions normally (bound by `nn::ro` at load), so it needs no symbol
    lookup tricks. Static modules, the game exefs and rtld are untouched.
 
 NRR format: this game's sdk only accepts the Switch 2 layout (`nso_tool.py mknrr --format 1`, the default):

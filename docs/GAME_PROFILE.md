@@ -49,9 +49,10 @@ or `"0x..."` strings; keys starting with `_` and `note` fields are ignored.
     `register_menu_group_provider`, and `register_menu_group_provider_ordered`); `game.SYSTEM_MENU_REG` names the register holding the menu there.
 - `game`: becomes `FEFW_GAME_<NAME>` macros in `build/nx/gen/fefw_game_offsets.h`, used by `nx/src/nx_game_hooks.cpp`.
 
-Everything else (main's build id, PLT/GOT slots of the redirected imports, `malloc`, the sdk symbol offsets, and
-`layout.subsdk9`: where the bootstrap module lands, i.e. the page-aligned sizes of `main` + `subsdk0..8`) is read
-from the game files. A profile saved before `layout` existed must be rebuilt from the game exefs.
+Everything else (main's build id, `.text` extent, `MOD0` offset, `.bss` tail boot-slot address, PLT/GOT slots of
+the redirected imports, `malloc`, and the sdk symbol offsets) is read from the game files. The NRO bootstrap does
+not store or depend on a fixed `main -> subsdk9` distance, so extra `subsdk3..8` modules in a player's `exefs/`
+cannot shift or break boot. A profile saved before `main.slot_va` existed must be rebuilt from the game exefs.
 
 ## Saving a profile for CI
 
