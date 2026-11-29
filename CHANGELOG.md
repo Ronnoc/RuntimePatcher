@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+- Switch/emulator plugin loader (`nx_game_hooks.cpp`): added legacy API v2 fallback when a third-party plugin's
+  `fefw_plugin_main` rejects API v3, including a compatibility `get_buttons()` slot at `+0x60` backed by per-frame
+  accumulated npad state.
+
 ## [0.3.1]
 
 - Fixed Switch runtime linking against saved game profiles (the `v0.3.0` Release CI failure): removed the

@@ -243,9 +243,13 @@ int register_frame_callback(FefwFrameFn fn, void* user) {
 // ------------------------------------------------------------------------------------------------
 volatile uint64_t g_inject_buttons = 0;
 volatile uint32_t g_inject_frames = 0;
+volatile uint64_t g_buttons_accum = 0;
+volatile uint64_t g_last_buttons = 0;
 volatile int g_tick_busy = 0;
 uint64_t g_last_tick = 0;
 uint64_t g_frame = 0;
+
+uint64_t api_v2_get_buttons() { return __atomic_load_n(&g_last_buttons, __ATOMIC_ACQUIRE); }
 
 void inject_buttons(uint64_t buttons, uint32_t frames) {
     __atomic_store_n(&g_inject_buttons, buttons, __ATOMIC_RELEASE);
@@ -265,6 +269,8 @@ void frame_tick() {
     if (now - g_last_tick >= 19200000ull / 125) {  // 19.2 MHz system counter
         g_last_tick = now;
         ++g_frame;
+        uint64_t btns = __atomic_exchange_n(&g_buttons_accum, 0, __ATOMIC_ACQ_REL);
+        __atomic_store_n(&g_last_buttons, btns, __ATOMIC_RELEASE);
         uint32_t f = __atomic_load_n(&g_inject_frames, __ATOMIC_ACQUIRE);
         if (f) __atomic_store_n(&g_inject_frames, f - 1, __ATOMIC_RELEASE);
         int n = __atomic_load_n(&g_frame_callback_count, __ATOMIC_ACQUIRE);
@@ -277,6 +283,10 @@ void frame_tick() {
 
 // nn::hid::Npad*State: { s64 sampling_number; NpadButtonSet buttons; AnalogStick l, r; attributes; }
 void post_npad(void* state) {
+    if (state) {
+        uint64_t btns = reinterpret_cast<const uint64_t*>(state)[1];
+        __atomic_fetch_or(&g_buttons_accum, btns, __ATOMIC_RELAXED);
+    }
     frame_tick();
     if (__atomic_load_n(&g_inject_frames, __ATOMIC_ACQUIRE) && state) {
         reinterpret_cast<uint64_t*>(state)[1] |= __atomic_load_n(&g_inject_buttons, __ATOMIC_ACQUIRE);
@@ -299,7 +309,31 @@ char g_language[8] = "";
 
 const char* api_get_language() { return g_language; }
 
+// Backwards-compatibility table for plugins compiled against legacy FefwApi v2
+// (which check api->version == 2 strictly and may read an optional get_buttons() slot at +0x60).
+struct FefwApiV2Compat {
+    uint32_t version;
+    uint32_t size;
+    uintptr_t main_base;
+    void (*log)(const char* fmt, ...);
+    int (*register_system_menu_provider)(FefwMenuProviderFn fn, void* user);
+    int (*register_frame_callback)(FefwFrameFn fn, void* user);
+    void (*inject_buttons)(uint64_t buttons, uint32_t frames);
+    void* (*menu_add_entry)(void* menu, const FefwMenuEntry* entry);
+    void* (*menu_open_submenu)(void* item);
+    void (*menu_refresh)(void* item);
+    int (*is_readable)(uintptr_t addr, size_t size);
+    int (*register_mid_hook)(const char* name, FefwMidHookFn fn, void* user);
+    const char* (*get_language)(void);
+    uint64_t (*get_buttons)(void);
+};
+static_assert(offsetof(FefwApiV2Compat, get_language) == offsetof(FefwApi, get_language),
+              "FefwApiV2Compat prefix must match FefwApi");
+static_assert(offsetof(FefwApiV2Compat, get_buttons) == 0x60, "FefwApiV2Compat::get_buttons must sit at +0x60");
+static_assert(sizeof(FefwApiV2Compat) == 0x68, "FefwApiV2Compat must be 0x68 bytes");
+
 FefwApi g_api{};
+FefwApiV2Compat g_api_v2{};
 
 using Result = uint32_t;
 void* alloc_pages(size_t size) {
@@ -374,6 +408,11 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     g_api.register_service = &api_register_service;
     g_api.get_service = &api_get_service;
 
+    memcpy(&g_api_v2, &g_api, offsetof(FefwApiV2Compat, get_buttons));
+    g_api_v2.version = 2u;
+    g_api_v2.size = sizeof(FefwApiV2Compat);
+    g_api_v2.get_buttons = &api_v2_get_buttons;
+
 #if FEFW_NX_NRO
     auto ro_init = static_cast<Result (*)()>(nullptr);
     auto ro_register = reinterpret_cast<Result (*)(void*, const void*)>(&nn::ro::RegisterModuleInfo);
@@ -428,7 +467,15 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
             log("plugin %s: load failed (0x%x)", name, r);
             continue;
         }
-        int rc = reinterpret_cast<FefwPluginMainFn>(entry)(&g_api);
+        auto main_fn = reinterpret_cast<FefwPluginMainFn>(entry);
+        int rc = main_fn(&g_api);
+        if (rc != 0) {
+            int rc_v2 = main_fn(reinterpret_cast<const FefwApi*>(&g_api_v2));
+            if (rc_v2 == 0) {
+                log("plugin %s: loaded via legacy API v2 fallback", name);
+                continue;
+            }
+        }
         log("plugin %s: loaded, fefw_plugin_main -> %d", name, rc);
     }
 }
