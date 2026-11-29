@@ -2,11 +2,18 @@
 
 All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org/).
 
-## [Unreleased]
+## [0.3.2]
 
+- Made the Switch/emulator NRO bootstrap (`subsdk9` + `main` IPS) completely layout-independent: `subsdk9` now
+  locates `main` dynamically via `DT_INIT` (`svcQueryMemory`) and writes its dispatch pointers into a 16-byte slot
+  in `main`'s `.bss` tail, while all IPS branches stay strictly inside `main`'s `.text` tail padding. Eliminates
+  `layout.subsdk9` so a single build boots cleanly whether or not extra `subsdk3..8` modules are present (and falls
+  back gracefully to the original PLT if `subsdk9` is absent).
 - Switch/emulator plugin loader (`nx_game_hooks.cpp`): added legacy API v2 fallback when a third-party plugin's
   `fefw_plugin_main` rejects API v3, including a compatibility `get_buttons()` slot at `+0x60` backed by per-frame
   accumulated npad state.
+- Inter-plugin `ServiceRegistry` (`register_service` / `get_service`) and nested slash-separated subgroup paths in
+  `MenuHost`.
 
 ## [0.3.1]
 
