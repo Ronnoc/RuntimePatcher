@@ -2,6 +2,14 @@
 
 All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [0.3.3]
+
+- Fixed `subsdk9` `find_main_base()` (`nx/boot/boot.c`) failing with `[FEFW-BOOT] main module not found`:
+  - Fixed little-endian `"MOD0"` magic typo (`0x304F444D` `"MDO0"` -> `((u32)'M' | 'O'<<8 | 'D'<<16 | '0'<<24)`).
+  - Replaced `svcQueryMemory(0)` scan (which hit Horizon's synthetic `Inaccessible` block below `0x8000000` and
+    terminated immediately on iteration 0) with a downward scan from `subsdk9`'s own code address plus an upward
+    fallback.
+
 ## [0.3.2]
 
 - Made the Switch/emulator NRO bootstrap (`subsdk9` + `main` IPS) completely layout-independent: `subsdk9` now

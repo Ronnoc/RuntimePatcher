@@ -57,21 +57,40 @@ static u32 query_memory(MemInfo* out, u64 addr) {
     return (u32)x0;
 }
 
-// Locate main's runtime base by scanning R-X regions for main's exact text-page extent + MOD0 signature.
+#define FEFW_MOD0_MAGIC ((u32)'M' | ((u32)'O' << 8) | ((u32)'D' << 16) | ((u32)'0' << 24))
+
+static int is_main_region(const MemInfo* mi) {
+    return (mi->perm & 7u) == 5u && mi->size == MAIN_TEXT_PAGES &&
+           *(const u32*)(mi->addr + 4) == MAIN_MOD0 &&
+           *(const u32*)(mi->addr + MAIN_MOD0) == FEFW_MOD0_MAGIC;
+}
+
+// Locate main's runtime base by scanning R-X regions around our own module for main's exact
+// text-page extent + MOD0 signature.
+// Note: never start svcQueryMemory at 0 — on Horizon (39-bit address space starting at 0x8000000),
+// addr=0 is below address_space_start, so the kernel returns a synthetic Inaccessible block
+// {addr=address_space_end, size=-address_space_end} whose addr+size wraps to 0.
 static u64 find_main_base(void) {
-    u64 addr = 0;
+    u64 self = (u64)fefw_boot_dispatch;
+    // 1. Scan downwards from our own code (main is mapped below subsdk9 in the static code region).
+    u64 cur = self;
     for (u32 guard = 0; guard < 0x10000; guard++) {
         MemInfo mi;
-        if (query_memory(&mi, addr) != 0) break;
-        if ((mi.perm & 7u) == 5u && mi.size == MAIN_TEXT_PAGES) {
-            if (*(const u32*)(mi.addr + 4) == MAIN_MOD0 &&
-                *(const u32*)(mi.addr + MAIN_MOD0) == 0x304F444Du /* "MOD0" */) {
-                return mi.addr;
-            }
-        }
+        if (query_memory(&mi, cur) != 0) break;
+        if (mi.addr > cur) break;  // stepped below address_space_start (synthetic Inaccessible)
+        if (is_main_region(&mi)) return mi.addr;
+        if (mi.addr == 0) break;
+        cur = mi.addr - 1;
+    }
+    // 2. Fallback: scan upwards from our own code in case a loader maps subsdk9 below main.
+    cur = self;
+    for (u32 guard = 0; guard < 0x10000; guard++) {
+        MemInfo mi;
+        if (query_memory(&mi, cur) != 0) break;
+        if (is_main_region(&mi)) return mi.addr;
         u64 next = mi.addr + mi.size;
-        if (next <= addr) break;
-        addr = next;
+        if (next <= cur) break;
+        cur = next;
     }
     return 0;
 }
