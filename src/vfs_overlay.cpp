@@ -669,9 +669,9 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
     if (!patches_arr.is_arr()) return;
     for (const auto& op : patches_arr.arr_val) {
         if (!op.is_obj()) continue;
-        int sheet_idx = static_cast<int>(op.int_or("sheet", 0));
-        if (sheet_idx < 0 || static_cast<size_t>(sheet_idx) >= sheets.size()) continue;
-        GameTable& sheet = sheets[static_cast<size_t>(sheet_idx)];
+        GameTable* sheet_ptr = resolve_patch_sheet(sheets, static_cast<int>(op.int_or("sheet", 0)), op.str_or("sheet_name"));
+        if (!sheet_ptr) continue;
+        GameTable& sheet = *sheet_ptr;
         std::string type = op.str_or("op");
 
         if (type == "UPSERT_KEYED_ROW") {
@@ -1053,6 +1053,20 @@ void discover_mods_in_overlay(const std::string& ov_dir,
 }
 
 }  // namespace
+
+GameTable* resolve_patch_sheet(std::vector<GameTable>& sheets, int index, const std::string& name) {
+    if (!name.empty()) {
+        for (auto& s : sheets)
+            if (s.name == name) return &s;
+        return nullptr;
+    }
+    if (index < 0) return nullptr;
+    for (auto& s : sheets) {
+        if (s.name.empty() && s.rows.empty() && s.groups.empty()) continue;
+        if (index-- == 0) return &s;
+    }
+    return nullptr;
+}
 
 #ifndef FEFW_FOUNDATION_NO_STD_FILESYSTEM
 HostFs make_std_host_fs() {

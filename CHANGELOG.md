@@ -2,6 +2,12 @@
 
 All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org/).
 
+## [Unreleased]
+
+- Table patches can target a sheet by name: `"sheet_name"` (matched against the sheet's name) wins over the
+  numeric `"sheet"`. A numeric `"sheet"` now skips unnamed, empty placeholder sheets, so a table that another mod
+  rewrote with an extra sheet no longer sends patches to the wrong sheet.
+
 ## [0.3.3]
 
 - Fixed `subsdk9` `find_main_base()` (`nx/boot/boot.c`) failing with `[FEFW-BOOT] main module not found`:

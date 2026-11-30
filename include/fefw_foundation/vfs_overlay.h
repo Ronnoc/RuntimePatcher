@@ -64,6 +64,11 @@ struct HostFs {
 // HostFs implementation backed by std::filesystem (PC builds).
 HostFs make_std_host_fs();
 
+// Sheet a table patch targets: by `name` (GameTable::name) when non-empty, else the `index`-th sheet not
+// counting unnamed empty placeholder sheets (one third-party Item.bin rewrite inserts one after sheet 0,
+// which would otherwise move every patch on later sheets onto the wrong table). nullptr when none.
+GameTable* resolve_patch_sheet(std::vector<GameTable>& sheets, int index, const std::string& name = {});
+
 // Scans `overlay_dirs` (or discovered `/GameData/Classes/*.json` inside the virtual tree) for modular
 // FEFW RuntimePatcher mods (`<id>.json`, `manifest.json`, or legacy `.delta`), merges their patches onto
 // the base RomFS files via `read_base_file`, and outputs the synthesized in-memory files into `out_result`.

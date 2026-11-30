@@ -579,6 +579,20 @@ static void test_service_registry() {
     CHECK(reg.register_service(too_long.c_str(), &svc_a) == 0);
 }
 
+static void test_patch_sheet_skips_placeholder() {
+    std::vector<GameTable> sheets(4);
+    sheets[0].name = "item";
+    sheets[0].rows.resize(1);
+    sheets[2].name = "shop";  // sheets[1]: unnamed, empty placeholder
+    sheets[3].name = "lottery";
+    CHECK(resolve_patch_sheet(sheets, 0) == &sheets[0]);
+    CHECK(resolve_patch_sheet(sheets, 1) == &sheets[2]);
+    CHECK(resolve_patch_sheet(sheets, 2) == &sheets[3]);
+    CHECK(resolve_patch_sheet(sheets, 3) == nullptr);
+    CHECK(resolve_patch_sheet(sheets, 0, "lottery") == &sheets[3]);
+    CHECK(resolve_patch_sheet(sheets, 0, "missing") == nullptr);
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -590,6 +604,7 @@ int main() {
     test_menu_host_nested_subgroups();
     test_vfs_overlay_discovery();
     test_service_registry();
+    test_patch_sheet_skips_placeholder();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
