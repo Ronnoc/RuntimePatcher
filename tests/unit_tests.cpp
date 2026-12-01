@@ -942,6 +942,67 @@ void test_zstd_deltas() {
     CHECK(synth_bin == target_raw);
 }
 
+static void test_skill_row_range_notes() {
+    std::vector<uint8_t> base_skill = GameTable::write_sheets({make_table()});
+
+    const std::string m_a = R"({
+      "id": "mod_a",
+      "table_patches": {
+        "/GameData/Skill.bin": [
+          {"op": "APPEND_ROW", "sheet": 0, "key": "SID_A1", "clone_from_where": {"column": 0, "equals": "UID_A"}, "columns": {"0": "SID_A1"}},
+          {"op": "APPEND_ROW", "sheet": 0, "key": "SID_A2", "clone_from_where": {"column": 0, "equals": "UID_B"}, "columns": {"0": "SID_A2"}}
+        ]
+      }
+    })";
+    const std::string m_b = R"({
+      "id": "mod_b",
+      "table_patches": {
+        "/GameData/Skill.bin": [
+          {"op": "APPEND_ROW", "sheet": 0, "key": "SID_B1", "clone_from_where": {"column": 0, "equals": "UID_A"}, "columns": {"0": "SID_B1"}}
+        ]
+      }
+    })";
+
+    std::map<std::string, std::string> files = {
+        {"/m/GameData/Classes/a.json", m_a},
+        {"/m/GameData/Classes/b.json", m_b},
+    };
+    HostFs fs;
+    fs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+        auto it = files.find(p);
+        if (it == files.end()) return false;
+        out.assign(it->second.begin(), it->second.end());
+        return true;
+    };
+    fs.list_dir = [&](const std::string& dir, std::vector<HostDirEntry>& out) {
+        if (dir == "/m/GameData/Classes") {
+            out = {{"a.json", false}, {"b.json", false}};
+            return true;
+        }
+        return false;
+    };
+
+    VfsOverlayPlan plan;
+    std::string err;
+    CHECK(plan_vfs_overlays({"/m"}, fs, plan, &err));
+    CHECK(plan.targets("/GameData/Skill.bin"));
+
+    auto read_base = [&](const std::string& vp, std::vector<uint8_t>& out) {
+        if (vp == "/GameData/Skill.bin") { out = base_skill; return true; }
+        return false;
+    };
+
+    std::vector<uint8_t> synth;
+    std::vector<std::string> notes;
+    CHECK(synthesize_vfs_file(plan, "/GameData/Skill.bin", read_base, synth, &err, &notes));
+    CHECK(notes.size() == 3);
+    if (notes.size() == 3) {
+        CHECK(notes[0] == "Skill.bin rows: base=2 -> total=5 (+3)");
+        CHECK(notes[1] == "  Skill.bin [+2] rows [2..3] <- mod_a");
+        CHECK(notes[2] == "  Skill.bin [+1] rows [4..4] <- mod_b");
+    }
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -957,6 +1018,7 @@ int main() {
     test_bntx_rename_and_vfs_aliases();
     test_voice_index_patches();
     test_zstd_deltas();
+    test_skill_row_range_notes();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

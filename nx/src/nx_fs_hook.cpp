@@ -410,13 +410,15 @@ SynthFile* acquire_synth(const std::string& mount, const std::string& vpath) {
         auto* nf = new SynthFile();
         nf->vpath = vpath;
         std::string err;
-        if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, nf->data, &err)) {
+        std::vector<std::string> notes;
+        if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, nf->data, &err, &notes)) {
             f = nf;
             (*g_live)[vpath] = f;
             g_live_bytes += f->data.size();
             ++g_build_count;
             fefw_nx::log("built %s (%zu bytes; live %zu bytes in %zu file(s); builds %d, hits %d)", vpath.c_str(),
                          f->data.size(), g_live_bytes, g_live->size(), g_build_count, g_cache_hits);
+            for (const auto& line : notes) fefw_nx::log("%s", line.c_str());
         } else {
             fefw_nx::log("build of %s failed (%s): serving the base file", vpath.c_str(),
                          err.empty() ? "no base" : err.c_str());

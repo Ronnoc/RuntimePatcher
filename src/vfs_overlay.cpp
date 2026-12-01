@@ -1218,12 +1218,17 @@ std::string normalize_vpath(std::string p) {
     return p;
 }
 
+struct ModTablePatch {
+    std::string mod_id;
+    JsonVal ops;
+};
+
 struct VfsOverlayPlan::Impl {
     std::vector<DiscoveredMod> mods;
     bool touches_job = false;
     bool touches_skill = false;
     bool touches_asset = false;
-    std::map<std::string, std::vector<JsonVal>> custom_table_patches;
+    std::map<std::string, std::vector<ModTablePatch>> custom_table_patches;
     std::map<std::string, std::map<std::string, std::string>> lang_to_job_msgs;
     std::map<std::string, std::map<std::string, std::string>> lang_to_skill_msgs;
     std::vector<BntxTexturePatch> job_icon_patches;
@@ -1335,7 +1340,7 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
         if (const auto* tp = m.manifest.get("table_patches"); tp && tp->is_obj()) {
             for (const auto& [vpath, ops] : tp->obj_val) {
                 if (ops.is_arr()) {
-                    custom_table_patches[vpath].push_back(ops);
+                    custom_table_patches[vpath].push_back({m.id, ops});
                 }
             }
         }
@@ -1536,12 +1541,24 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
                          const std::string& vpath,
                          const ReadVirtualFileFn& read_base_file,
                          std::vector<uint8_t>& out,
-                         std::string* err) {
+                         std::string* err,
+                         std::vector<std::string>* notes) {
     out.clear();
     if (!plan.impl || !plan.targets(vpath)) return false;
     const auto& I = *plan.impl;
     const auto& mods = I.mods;
     bool have = false;  // `out` holds this file's bytes so far (later stages build on earlier ones)
+
+    struct SkillRowRange {
+        std::string mod_id;
+        size_t start = 0;
+        size_t count = 0;
+    };
+    const bool track_skill_rows = (notes != nullptr && vpath == "/GameData/Skill.bin");
+    bool skill_base_recorded = false;
+    size_t skill_base_rows = 0;
+    size_t skill_total_rows = 0;
+    std::vector<SkillRowRange> skill_ranges;
 
     // 1-3. class / skill manifests on Job.bin, Skill.bin, AssetTable.bin
     if (vpath == "/GameData/Job.bin" && I.touches_job) {
@@ -1556,7 +1573,19 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
         std::vector<uint8_t> base;
         std::vector<GameTable> sheets;
         if (read_base_file(vpath, base) && GameTable::read_sheets(base, sheets, true, err) && !sheets.empty()) {
-            for (const auto& m : mods) apply_skill_manifest_to_skill_table(sheets[0], m.manifest);
+            if (track_skill_rows) {
+                skill_base_rows = sheets[0].rows.size();
+                skill_base_recorded = true;
+            }
+            for (const auto& m : mods) {
+                size_t before = sheets[0].rows.size();
+                apply_skill_manifest_to_skill_table(sheets[0], m.manifest);
+                size_t after = sheets[0].rows.size();
+                if (track_skill_rows && after > before) {
+                    skill_ranges.push_back({m.id, before, after - before});
+                }
+            }
+            if (track_skill_rows) skill_total_rows = sheets[0].rows.size();
             out = GameTable::write_sheets(sheets);
             have = true;
         }
@@ -1580,9 +1609,33 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
         }
         std::vector<GameTable> sheets;
         if (GameTable::read_sheets(base, sheets, true, err)) {
-            for (const auto& ops : it->second) apply_generic_table_patches(sheets, ops);
+            if (track_skill_rows && !skill_base_recorded && !sheets.empty()) {
+                skill_base_rows = sheets[0].rows.size();
+                skill_base_recorded = true;
+            }
+            for (const auto& entry : it->second) {
+                size_t before = !sheets.empty() ? sheets[0].rows.size() : 0;
+                apply_generic_table_patches(sheets, entry.ops);
+                size_t after = !sheets.empty() ? sheets[0].rows.size() : 0;
+                if (track_skill_rows && after > before) {
+                    skill_ranges.push_back({entry.mod_id, before, after - before});
+                }
+            }
+            if (track_skill_rows && !sheets.empty()) skill_total_rows = sheets[0].rows.size();
             out = GameTable::write_sheets(sheets);
             have = true;
+        }
+    }
+
+    if (track_skill_rows && skill_base_recorded) {
+        size_t added = (skill_total_rows > skill_base_rows) ? (skill_total_rows - skill_base_rows) : 0;
+        notes->push_back("Skill.bin rows: base=" + std::to_string(skill_base_rows) +
+                         " -> total=" + std::to_string(skill_total_rows) +
+                         " (+" + std::to_string(added) + ")");
+        for (const auto& r : skill_ranges) {
+            notes->push_back("  Skill.bin [+" + std::to_string(r.count) + "] rows [" +
+                             std::to_string(r.start) + ".." + std::to_string(r.start + r.count - 1) +
+                             "] <- " + r.mod_id);
         }
     }
 

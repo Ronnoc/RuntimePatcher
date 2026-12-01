@@ -92,10 +92,12 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
                        std::string* err = nullptr);
 
 // Builds the patched bytes of one planned file. Returns false if `vpath` is not a target or its base is missing.
+// When `notes` is non-null, appends human-readable diagnostic lines (e.g. per-mod Skill.bin row ranges).
 bool synthesize_vfs_file(const VfsOverlayPlan& plan,
                          const std::string& vpath,
                          const ReadVirtualFileFn& read_base_file,
                          std::vector<uint8_t>& out,
-                         std::string* err = nullptr);
+                         std::string* err = nullptr,
+                         std::vector<std::string>* notes = nullptr);
 
 }  // namespace fefw_foundation

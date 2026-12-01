@@ -118,10 +118,12 @@ void on_edit(const NxModFile* file, void* user) {
     };
     std::vector<uint8_t> out;
     std::string err;
-    if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, out, &err)) {
+    std::vector<std::string> notes;
+    if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, out, &err, &notes)) {
         file->replace(file, out.data(), out.size());
         logf(2, "patched %s (%llu -> %zu bytes)", vpath.c_str(), static_cast<unsigned long long>(file->size),
              out.size());
+        for (const auto& line : notes) logf(2, "%s", line.c_str());
     } else {
         logf(1, "%s left as it is (%s)", vpath.c_str(), err.empty() ? "nothing to apply" : err.c_str());
     }
