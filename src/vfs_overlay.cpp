@@ -1112,6 +1112,98 @@ struct BntxAliasSpec {
     std::map<std::string, std::string> renames;
 };
 
+struct VoiceIndexEntry {
+    std::string name;
+    std::string path;
+    uint16_t channels = 1;
+};
+
+struct VoiceIndexPatchBlock {
+    std::string after;
+    std::vector<VoiceIndexEntry> entries;
+};
+
+static bool patch_voice_index_bytes(const std::vector<uint8_t>& base,
+                                    const std::vector<VoiceIndexPatchBlock>& blocks,
+                                    std::vector<uint8_t>& out,
+                                    std::string* err) {
+    if (base.size() < 5 || base[0] != 0x01 || base[base.size() - 4] != 0 || base[base.size() - 3] != 0 ||
+        base[base.size() - 2] != 0 || base[base.size() - 1] != 0) {
+        if (err) *err = "unexpected voice index layout";
+        return false;
+    }
+    const size_t body_end = base.size() - 4;
+    std::vector<VoiceIndexEntry> recs;
+    recs.reserve(base.size() / 64);
+    std::set<std::string> have;
+
+    size_t p = 1;
+    while (p < body_end) {
+        size_t e = p;
+        while (e < body_end && base[e] != 0) ++e;
+        if (e >= body_end) {
+            if (err) *err = "truncated voice index record name";
+            return false;
+        }
+        size_t f = e + 1;
+        while (f < body_end && base[f] != 0) ++f;
+        if (f + 2 >= body_end) {
+            if (err) *err = "truncated voice index record path/channels";
+            return false;
+        }
+        VoiceIndexEntry rec;
+        rec.name.resize(e - p);
+        for (size_t i = 0; i < e - p; ++i) rec.name[i] = static_cast<char>(base[p + i] ^ 0xFFu);
+        rec.path.resize(f - (e + 1));
+        for (size_t i = 0; i < f - (e + 1); ++i) rec.path[i] = static_cast<char>(base[e + 1 + i] ^ 0xFFu);
+        rec.channels = static_cast<uint16_t>(base[f + 1]) | (static_cast<uint16_t>(base[f + 2]) << 8);
+        have.insert(rec.name);
+        recs.push_back(std::move(rec));
+        p = f + 3;
+    }
+
+    for (const auto& blk : blocks) {
+        std::vector<VoiceIndexEntry> added;
+        added.reserve(blk.entries.size());
+        for (const auto& entry : blk.entries) {
+            if (entry.name.empty() || entry.path.empty()) continue;
+            if (have.insert(entry.name).second) {
+                added.push_back(entry);
+            }
+        }
+        if (added.empty()) continue;
+        size_t pos = recs.size();
+        if (!blk.after.empty()) {
+            for (size_t i = recs.size(); i > 0; --i) {
+                if (recs[i - 1].name.find(blk.after) != std::string::npos) {
+                    pos = i;
+                    break;
+                }
+            }
+        }
+        recs.insert(recs.begin() + static_cast<std::ptrdiff_t>(pos), added.begin(), added.end());
+    }
+
+    size_t total = 1 + 4;
+    for (const auto& rec : recs) total += rec.name.size() + 1 + rec.path.size() + 1 + 2;
+    out.clear();
+    out.reserve(total);
+    out.push_back(0x01);
+    for (const auto& rec : recs) {
+        for (unsigned char c : rec.name) out.push_back(static_cast<uint8_t>(c ^ 0xFFu));
+        out.push_back(0x00);
+        for (unsigned char c : rec.path) out.push_back(static_cast<uint8_t>(c ^ 0xFFu));
+        out.push_back(0x00);
+        out.push_back(static_cast<uint8_t>(rec.channels & 0xFFu));
+        out.push_back(static_cast<uint8_t>((rec.channels >> 8) & 0xFFu));
+    }
+    out.push_back(0x00);
+    out.push_back(0x00);
+    out.push_back(0x00);
+    out.push_back(0x00);
+    return true;
+}
+
 std::string normalize_vpath(std::string p) {
     for (char& c : p) {
         if (c == '\\') c = '/';
@@ -1139,6 +1231,8 @@ struct VfsOverlayPlan::Impl {
     std::map<std::string, std::string> file_aliases;
     // Standalone BNTX (.bntx / .bntx.zst) aliases with optional texture renaming: target_vpath -> spec
     std::map<std::string, BntxAliasSpec> bntx_aliases;
+    // Incremental voice/stream index patches (XOR-0xFF null-terminated record lists): vpath -> patch blocks
+    std::map<std::string, std::vector<VoiceIndexPatchBlock>> voice_index_patches;
 };
 
 bool VfsOverlayPlan::targets(const std::string& vpath) const { return target_paths.count(vpath) != 0; }
@@ -1332,6 +1426,53 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
             }
         }
 
+        // Incremental voice/stream index patches:
+        // "voice_index_patches": {
+        //   "/Sound/V_JP.bin": {
+        //     "after": "_Donor_",
+        //     "entries": [ ["clip_name", "stream/path.opus", 1], { "name": "...", "path": "...", "channels": 2 } ]
+        //   }
+        // }
+        if (const auto* vp = m.manifest.get("voice_index_patches"); vp && vp->is_obj()) {
+            auto parse_entries = [](const JsonVal& arr, std::vector<VoiceIndexEntry>& out_entries) {
+                if (!arr.is_arr()) return;
+                for (const auto& item : arr.arr_val) {
+                    VoiceIndexEntry e;
+                    if (item.is_arr() && item.arr_val.size() >= 2 && item.arr_val[0].is_str() &&
+                        item.arr_val[1].is_str()) {
+                        e.name = item.arr_val[0].str_val;
+                        e.path = item.arr_val[1].str_val;
+                        if (item.arr_val.size() >= 3 && item.arr_val[2].is_num()) {
+                            e.channels = static_cast<uint16_t>(item.arr_val[2].num_val);
+                        }
+                    } else if (item.is_obj()) {
+                        e.name = item.str_or("name");
+                        e.path = item.str_or("path");
+                        if (const auto* ch = item.get("channels"); ch && ch->is_num()) {
+                            e.channels = static_cast<uint16_t>(ch->num_val);
+                        }
+                    }
+                    if (!e.name.empty() && !e.path.empty()) {
+                        out_entries.push_back(std::move(e));
+                    }
+                }
+            };
+            for (const auto& [target_raw, spec_val] : vp->obj_val) {
+                if (target_raw.empty()) continue;
+                std::string target = normalize_vpath(target_raw);
+                if (spec_val.is_obj()) {
+                    VoiceIndexPatchBlock blk;
+                    blk.after = spec_val.str_or("after");
+                    if (const auto* en = spec_val.get("entries")) parse_entries(*en, blk.entries);
+                    if (!blk.entries.empty()) I.voice_index_patches[target].push_back(std::move(blk));
+                } else if (spec_val.is_arr()) {
+                    VoiceIndexPatchBlock blk;
+                    parse_entries(spec_val, blk.entries);
+                    if (!blk.entries.empty()) I.voice_index_patches[target].push_back(std::move(blk));
+                }
+            }
+        }
+
         collect_localization_entries(m.manifest, lang_to_job_msgs, lang_to_skill_msgs);
     }
 
@@ -1352,6 +1493,7 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
     for (const auto& kv : I.bntx_patches) T.insert(kv.first);
     for (const auto& kv : I.file_aliases) T.insert(kv.first);
     for (const auto& kv : I.bntx_aliases) T.insert(kv.first);
+    for (const auto& kv : I.voice_index_patches) T.insert(kv.first);
     return true;
 }
 
@@ -1487,6 +1629,21 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
                 out = std::move(renamed);
                 have = true;
             }
+        }
+    }
+
+    // 9. incremental voice/stream index patches
+    if (auto vi = I.voice_index_patches.find(vpath); vi != I.voice_index_patches.end()) {
+        std::vector<uint8_t> base, patched;
+        bool base_ok = have;
+        if (have) {
+            base = out;
+        } else {
+            base_ok = read_base_file(vpath, base);
+        }
+        if (base_ok && patch_voice_index_bytes(base, vi->second, patched, err)) {
+            out = std::move(patched);
+            have = true;
         }
     }
     return have;

@@ -768,6 +768,99 @@ static void test_bntx_rename_and_vfs_aliases() {
     CHECK(list_bntx_textures(synth_bntx, names, &err) && names.size() == 1 && names[0] == "tex1");
 }
 
+void test_voice_index_patches() {
+    auto encode_index = [](const std::vector<std::tuple<std::string, std::string, uint16_t>>& recs) {
+        std::vector<uint8_t> out;
+        out.push_back(0x01);
+        for (const auto& [name, path, ch] : recs) {
+            for (unsigned char c : name) out.push_back(static_cast<uint8_t>(c ^ 0xFFu));
+            out.push_back(0x00);
+            for (unsigned char c : path) out.push_back(static_cast<uint8_t>(c ^ 0xFFu));
+            out.push_back(0x00);
+            out.push_back(static_cast<uint8_t>(ch & 0xFFu));
+            out.push_back(static_cast<uint8_t>((ch >> 8) & 0xFFu));
+        }
+        out.insert(out.end(), {0, 0, 0, 0});
+        return out;
+    };
+
+    const std::vector<uint8_t> base_idx = encode_index({
+        {"V_JP_AV_Donor_00", "stream/V_JP/Donor_00.opus", 1},
+        {"V_JP_AV_Other_00", "stream/V_JP/Other_00.opus", 2},
+    });
+
+    const std::string mod1_json = R"({
+        "id": "voice_mod_a",
+        "enabled": true,
+        "voice_index_patches": {
+            "/Sound/V_JP.bin": {
+                "after": "_Donor_",
+                "entries": [
+                    ["V_JP_AV_A_00", "stream/V_JP/A_00.opus", 1],
+                    {"name": "V_JP_AV_A_01", "path": "stream/V_JP/A_01.opus", "channels": 2},
+                    ["V_JP_AV_Donor_00", "stream/V_JP/Dup.opus", 1]
+                ]
+            }
+        }
+    })";
+    const std::string mod2_json = R"({
+        "id": "voice_mod_b",
+        "enabled": true,
+        "voice_index_patches": {
+            "Sound/V_JP.bin": [
+                ["V_JP_AV_B_00", "stream/V_JP/B_00.opus"],
+                ["V_JP_AV_A_00", "stream/V_JP/DupFromA.opus", 1]
+            ]
+        }
+    })";
+
+    std::map<std::string, std::vector<uint8_t>> host_files;
+    host_files["/m1/GameData/Classes/voice_mod_a.json"].assign(mod1_json.begin(), mod1_json.end());
+    host_files["/m2/GameData/Classes/voice_mod_b.json"].assign(mod2_json.begin(), mod2_json.end());
+    std::map<std::string, std::vector<HostDirEntry>> host_dirs;
+    host_dirs["/m1/GameData/Classes"] = {{"voice_mod_a.json", false}};
+    host_dirs["/m2/GameData/Classes"] = {{"voice_mod_b.json", false}};
+
+    HostFs fs;
+    fs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+        auto it = host_files.find(p);
+        if (it == host_files.end()) return false;
+        out = it->second;
+        return true;
+    };
+    fs.list_dir = [&](const std::string& d, std::vector<HostDirEntry>& out) {
+        auto it = host_dirs.find(d);
+        if (it == host_dirs.end()) return false;
+        out = it->second;
+        return true;
+    };
+
+    VfsOverlayPlan plan;
+    std::string err;
+    CHECK(plan_vfs_overlays({"/m1", "/m2"}, fs, plan, &err));
+    CHECK(plan.targets("/Sound/V_JP.bin"));
+
+    auto read_base = [&](const std::string& vp, std::vector<uint8_t>& out) {
+        if (vp == "/Sound/V_JP.bin") {
+            out = base_idx;
+            return true;
+        }
+        return false;
+    };
+
+    std::vector<uint8_t> synth;
+    CHECK(synthesize_vfs_file(plan, "/Sound/V_JP.bin", read_base, synth, &err));
+
+    const std::vector<uint8_t> expected = encode_index({
+        {"V_JP_AV_Donor_00", "stream/V_JP/Donor_00.opus", 1},
+        {"V_JP_AV_A_00", "stream/V_JP/A_00.opus", 1},
+        {"V_JP_AV_A_01", "stream/V_JP/A_01.opus", 2},
+        {"V_JP_AV_Other_00", "stream/V_JP/Other_00.opus", 2},
+        {"V_JP_AV_B_00", "stream/V_JP/B_00.opus", 1},
+    });
+    CHECK(synth == expected);
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -781,6 +874,7 @@ int main() {
     test_service_registry();
     test_patch_sheet_skips_placeholder();
     test_bntx_rename_and_vfs_aliases();
+    test_voice_index_patches();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

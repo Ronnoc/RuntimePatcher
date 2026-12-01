@@ -4,6 +4,9 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+- Added `voice_index_patches` manifest section to the VFS overlay engine for incremental patching of XOR-0xFF
+  stream index files (`Sound/V_*.bin`), eliminating multi-megabyte full-file copies and letting multiple voice
+  mods stack without overwriting each other.
 - Added `file_aliases` and `bntx_aliases` manifest sections to the VFS overlay engine (plus standalone
   `rename_bntx_textures` / `list_bntx_textures` helpers in `bntx_patcher`), allowing mods to share one source file
   or standalone `.bntx`/`.bntx.zst` texture across many virtual paths with in-memory texture renaming instead of

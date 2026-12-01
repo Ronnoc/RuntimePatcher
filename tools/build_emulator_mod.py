@@ -624,7 +624,8 @@ def build_mods():
         os.makedirs(pkg, exist_ok=True)
         classes_dir = os.path.join(pkg, "romfs", "GameData", "Classes")
         # Both PC and Switch discover mod manifests through romfs/GameData/Classes/<id>.json.
-        if m.get("classes") or m.get("table_patches") or m.get("msbt_patches") or m.get("bntx_patches"):
+        if (m.get("classes") or m.get("table_patches") or m.get("msbt_patches") or m.get("bntx_patches")
+                or m.get("file_aliases") or m.get("bntx_aliases") or m.get("voice_index_patches")):
             os.makedirs(classes_dir, exist_ok=True)
             _write_overlay_manifest(m, classes_dir)
         if m.get("plugin"):

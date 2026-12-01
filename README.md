@@ -27,6 +27,8 @@ Each release is built for one game version (noted in the release); other version
 - **Asset deduplication (`file_aliases` & `bntx_aliases`).** Manifests can map multiple virtual RomFS paths to a
   single shared source file (`file_aliases`), or share one standalone `.bntx`/`.bntx.zst` while renaming its
   internal texture name in memory (`bntx_aliases`), avoiding duplicated textures or audio files on disk.
+- **Incremental voice stream index (`voice_index_patches`).** Manifests can register new audio clips into
+  `Sound/V_*.bin` stream indices at runtime instead of shipping full copies of the index files.
 - **Vanilla data stays intact.** New table rows are appended; existing rows and indices are never moved.
 - **No game file changes.** The default loader is a small `main` IPS that loads `runtime_patcher.nro` through
   the game's own `nn::ro`. A static `subsdk9` loader is available as a fallback.
