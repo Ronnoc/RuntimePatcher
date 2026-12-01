@@ -12,6 +12,10 @@ namespace fefw_foundation {
 // Zstandard helpers
 bool zstd_decompress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out_data, std::string* err = nullptr);
 bool zstd_compress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out_data, int level = 3, std::string* err = nullptr);
+bool zstd_decompress_with_prefix(const uint8_t* src, size_t src_len, const uint8_t* prefix, size_t prefix_len,
+                                 std::vector<uint8_t>& out_data, std::string* err = nullptr);
+bool zstd_compress_with_prefix(const uint8_t* src, size_t src_len, const uint8_t* prefix, size_t prefix_len,
+                               std::vector<uint8_t>& out_data, int level = 3, std::string* err = nullptr);
 
 // Attribute (ATR1) record for a NEW label. FEFW records are 74 bytes whose string fields are u32 offsets into
 // the section's string pool (e.g. byte 12 = speaker name, 24 = expression, 28 = motion script in talk files).

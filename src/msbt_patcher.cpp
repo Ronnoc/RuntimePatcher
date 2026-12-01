@@ -184,6 +184,69 @@ bool zstd_compress(const uint8_t* src, size_t src_len, std::vector<uint8_t>& out
     return true;
 }
 
+bool zstd_decompress_with_prefix(const uint8_t* src, size_t src_len, const uint8_t* prefix, size_t prefix_len,
+                                 std::vector<uint8_t>& out_data, std::string* err) {
+    ZSTD_DCtx* dctx = ZSTD_createDCtx();
+    if (!dctx) return false;
+    size_t pr = ZSTD_DCtx_refPrefix(dctx, prefix, prefix_len);
+    if (ZSTD_isError(pr)) {
+        if (err) *err = std::string("ZSTD_DCtx_refPrefix error: ") + ZSTD_getErrorName(pr);
+        ZSTD_freeDCtx(dctx);
+        return false;
+    }
+    unsigned long long content_size = ZSTD_getFrameContentSize(src, src_len);
+    if (content_size != ZSTD_CONTENTSIZE_UNKNOWN && content_size != ZSTD_CONTENTSIZE_ERROR) {
+        out_data.resize(static_cast<size_t>(content_size));
+        size_t ret = ZSTD_decompressDCtx(dctx, out_data.data(), out_data.size(), src, src_len);
+        ZSTD_freeDCtx(dctx);
+        if (ZSTD_isError(ret)) {
+            if (err) *err = std::string("ZSTD_decompressDCtx error: ") + ZSTD_getErrorName(ret);
+            return false;
+        }
+        out_data.resize(ret);
+        return true;
+    }
+
+    out_data.clear();
+    std::vector<uint8_t> chunk(64 * 1024);
+    ZSTD_inBuffer in_buf{src, src_len, 0};
+    while (in_buf.pos < in_buf.size) {
+        ZSTD_outBuffer out_buf{chunk.data(), chunk.size(), 0};
+        size_t ret = ZSTD_decompressStream(dctx, &out_buf, &in_buf);
+        if (ZSTD_isError(ret)) {
+            if (err) *err = std::string("ZSTD_decompressStream error: ") + ZSTD_getErrorName(ret);
+            ZSTD_freeDCtx(dctx);
+            return false;
+        }
+        out_data.insert(out_data.end(), chunk.begin(), chunk.begin() + static_cast<ptrdiff_t>(out_buf.pos));
+    }
+    ZSTD_freeDCtx(dctx);
+    return true;
+}
+
+bool zstd_compress_with_prefix(const uint8_t* src, size_t src_len, const uint8_t* prefix, size_t prefix_len,
+                               std::vector<uint8_t>& out_data, int level, std::string* err) {
+    ZSTD_CCtx* cctx = ZSTD_createCCtx();
+    if (!cctx) return false;
+    ZSTD_CCtx_setParameter(cctx, ZSTD_c_compressionLevel, level);
+    size_t pr = ZSTD_CCtx_refPrefix(cctx, prefix, prefix_len);
+    if (ZSTD_isError(pr)) {
+        if (err) *err = std::string("ZSTD_CCtx_refPrefix error: ") + ZSTD_getErrorName(pr);
+        ZSTD_freeCCtx(cctx);
+        return false;
+    }
+    size_t bound = ZSTD_compressBound(src_len);
+    out_data.resize(bound);
+    size_t ret = ZSTD_compress2(cctx, out_data.data(), out_data.size(), src, src_len);
+    ZSTD_freeCCtx(cctx);
+    if (ZSTD_isError(ret)) {
+        if (err) *err = std::string("ZSTD_compress2 error: ") + ZSTD_getErrorName(ret);
+        return false;
+    }
+    out_data.resize(ret);
+    return true;
+}
+
 // Rebuilds an ATR1 section so it holds one record per text entry after `added` new labels were appended.
 // Returns false (leaving `out_sec` empty) when the section does not have the expected parallel layout.
 bool rebuild_atr1(const std::vector<uint8_t>& raw, int atr_pos, uint32_t old_strings,

@@ -1112,6 +1112,12 @@ struct BntxAliasSpec {
     std::map<std::string, std::string> renames;
 };
 
+struct ZstdDeltaSpec {
+    std::string base;
+    std::string delta;
+    bool recompress_zst = false;
+};
+
 struct VoiceIndexEntry {
     std::string name;
     std::string path;
@@ -1233,6 +1239,8 @@ struct VfsOverlayPlan::Impl {
     std::map<std::string, BntxAliasSpec> bntx_aliases;
     // Incremental voice/stream index patches (XOR-0xFF null-terminated record lists): vpath -> patch blocks
     std::map<std::string, std::vector<VoiceIndexPatchBlock>> voice_index_patches;
+    // Zstd prefix-compressed deltas against a shared base file: target_vpath -> spec
+    std::map<std::string, ZstdDeltaSpec> zstd_deltas;
 };
 
 bool VfsOverlayPlan::targets(const std::string& vpath) const { return target_paths.count(vpath) != 0; }
@@ -1473,6 +1481,32 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
             }
         }
 
+        // Zstd prefix-compressed deltas against a shared base file:
+        // "zstd_deltas": {
+        //   "/Path/Target.bfres.zst": {
+        //     "base": "/Path/Base.bfres.zst",
+        //     "delta": "/Path/Target.bfres.zstd_delta"
+        //   }
+        // }
+        if (const auto* zd = m.manifest.get("zstd_deltas"); zd && zd->is_obj()) {
+            for (const auto& [target_raw, spec_val] : zd->obj_val) {
+                if (target_raw.empty() || !spec_val.is_obj()) continue;
+                std::string target = normalize_vpath(target_raw);
+                ZstdDeltaSpec spec;
+                spec.base = normalize_vpath(spec_val.str_or("base"));
+                spec.delta = normalize_vpath(spec_val.str_or("delta"));
+                bool default_recomp = target.size() >= 4 && target.compare(target.size() - 4, 4, ".zst") == 0;
+                if (const auto* rc = spec_val.get("recompress_zst"); rc && rc->is_bool()) {
+                    spec.recompress_zst = rc->b_val;
+                } else {
+                    spec.recompress_zst = default_recomp;
+                }
+                if (!spec.base.empty() && !spec.delta.empty() && target != spec.base && target != spec.delta) {
+                    I.zstd_deltas[target] = std::move(spec);
+                }
+            }
+        }
+
         collect_localization_entries(m.manifest, lang_to_job_msgs, lang_to_skill_msgs);
     }
 
@@ -1494,6 +1528,7 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
     for (const auto& kv : I.file_aliases) T.insert(kv.first);
     for (const auto& kv : I.bntx_aliases) T.insert(kv.first);
     for (const auto& kv : I.voice_index_patches) T.insert(kv.first);
+    for (const auto& kv : I.zstd_deltas) T.insert(kv.first);
     return true;
 }
 
@@ -1644,6 +1679,43 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
         if (base_ok && patch_voice_index_bytes(base, vi->second, patched, err)) {
             out = std::move(patched);
             have = true;
+        }
+    }
+
+    // 10. zstd prefix-compressed deltas against a shared base file
+    if (!have) {
+        if (auto zd = I.zstd_deltas.find(vpath); zd != I.zstd_deltas.end()) {
+            std::vector<uint8_t> base_bytes, delta_bytes;
+            if (read_base_file(zd->second.base, base_bytes) && read_base_file(zd->second.delta, delta_bytes)) {
+                std::vector<uint8_t> base_raw;
+                bool base_ok = true;
+                if (base_bytes.size() >= 4 && base_bytes[0] == 0x28 && base_bytes[1] == 0xB5 &&
+                    base_bytes[2] == 0x2F && base_bytes[3] == 0xFD) {
+                    base_ok = zstd_decompress(base_bytes.data(), base_bytes.size(), base_raw, err);
+                } else {
+                    base_raw = std::move(base_bytes);
+                }
+                base_bytes.clear();
+                base_bytes.shrink_to_fit();
+
+                std::vector<uint8_t> target_raw;
+                if (base_ok &&
+                    zstd_decompress_with_prefix(delta_bytes.data(), delta_bytes.size(), base_raw.data(),
+                                                base_raw.size(), target_raw, err)) {
+                    base_raw.clear();
+                    base_raw.shrink_to_fit();
+                    delta_bytes.clear();
+                    delta_bytes.shrink_to_fit();
+                    if (zd->second.recompress_zst) {
+                        if (zstd_compress(target_raw.data(), target_raw.size(), out, 1, err)) {
+                            have = true;
+                        }
+                    } else {
+                        out = std::move(target_raw);
+                        have = true;
+                    }
+                }
+            }
         }
     }
     return have;

@@ -4,6 +4,9 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+- Added `zstd_deltas` manifest section to the VFS overlay engine (plus `zstd_decompress_with_prefix` /
+  `zstd_compress_with_prefix` helpers), allowing mods to ship zstd prefix-compressed deltas against a shared
+  base asset instead of duplicating shared geometry/textures across dozens of `.bfres.zst` files.
 - Added `voice_index_patches` manifest section to the VFS overlay engine for incremental patching of XOR-0xFF
   stream index files (`Sound/V_*.bin`), eliminating multi-megabyte full-file copies and letting multiple voice
   mods stack without overwriting each other.

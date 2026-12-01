@@ -861,6 +861,87 @@ void test_voice_index_patches() {
     CHECK(synth == expected);
 }
 
+void test_zstd_deltas() {
+    // 128 KiB pseudo-random shared base + modified target (only 1 KiB changed)
+    std::vector<uint8_t> base_raw(128 * 1024);
+    uint32_t rng = 0x12345678u;
+    for (auto& b : base_raw) {
+        rng = rng * 1664525u + 1013904223u;
+        b = static_cast<uint8_t>(rng >> 24);
+    }
+    std::vector<uint8_t> target_raw = base_raw;
+    for (size_t i = 0; i < 1024; ++i) target_raw[4096 + i] ^= 0x5Au;
+
+    std::string err;
+    std::vector<uint8_t> base_zst, target_zst, delta;
+    CHECK(zstd_compress(base_raw.data(), base_raw.size(), base_zst, 3, &err));
+    CHECK(zstd_compress(target_raw.data(), target_raw.size(), target_zst, 3, &err));
+    CHECK(zstd_compress_with_prefix(target_raw.data(), target_raw.size(), base_raw.data(), base_raw.size(), delta, 3,
+                                    &err));
+    CHECK(delta.size() < target_zst.size() / 4);
+
+    std::vector<uint8_t> restored;
+    CHECK(zstd_decompress_with_prefix(delta.data(), delta.size(), base_raw.data(), base_raw.size(), restored, &err));
+    CHECK(restored == target_raw);
+
+    // VFS overlay end-to-end: .bfres.zst target (recompress_zst default true) + .bin target (default false)
+    const std::string mod_json = R"({
+        "id": "delta_test",
+        "enabled": true,
+        "zstd_deltas": {
+            "/Map/B/Terrain.bfres.zst": {
+                "base": "/Map/A/Terrain.bfres.zst",
+                "delta": "/Map/B/Terrain.bfres.zstd_delta"
+            },
+            "/Data/B.bin": {
+                "base": "/Data/A.bin",
+                "delta": "/Data/B.bin.zstd_delta"
+            }
+        }
+    })";
+    std::map<std::string, std::vector<uint8_t>> host_files;
+    host_files["/m/GameData/Classes/delta_test.json"].assign(mod_json.begin(), mod_json.end());
+    std::map<std::string, std::vector<HostDirEntry>> host_dirs;
+    host_dirs["/m/GameData/Classes"] = {{"delta_test.json", false}};
+
+    HostFs fs;
+    fs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+        auto it = host_files.find(p);
+        if (it == host_files.end()) return false;
+        out = it->second;
+        return true;
+    };
+    fs.list_dir = [&](const std::string& d, std::vector<HostDirEntry>& out) {
+        auto it = host_dirs.find(d);
+        if (it == host_dirs.end()) return false;
+        out = it->second;
+        return true;
+    };
+
+    VfsOverlayPlan plan;
+    CHECK(plan_vfs_overlays({"/m"}, fs, plan, &err));
+    CHECK(plan.targets("/Map/B/Terrain.bfres.zst"));
+    CHECK(plan.targets("/Data/B.bin"));
+
+    auto read_base = [&](const std::string& vp, std::vector<uint8_t>& out) {
+        if (vp == "/Map/A/Terrain.bfres.zst") { out = base_zst; return true; }
+        if (vp == "/Map/B/Terrain.bfres.zstd_delta") { out = delta; return true; }
+        if (vp == "/Data/A.bin") { out = base_raw; return true; }
+        if (vp == "/Data/B.bin.zstd_delta") { out = delta; return true; }
+        return false;
+    };
+
+    std::vector<uint8_t> synth_zst, synth_unpacked, synth_bin;
+    CHECK(synthesize_vfs_file(plan, "/Map/B/Terrain.bfres.zst", read_base, synth_zst, &err));
+    CHECK(synth_zst.size() >= 4 && synth_zst[0] == 0x28 && synth_zst[1] == 0xB5 && synth_zst[2] == 0x2F &&
+          synth_zst[3] == 0xFD);
+    CHECK(zstd_decompress(synth_zst.data(), synth_zst.size(), synth_unpacked, &err));
+    CHECK(synth_unpacked == target_raw);
+
+    CHECK(synthesize_vfs_file(plan, "/Data/B.bin", read_base, synth_bin, &err));
+    CHECK(synth_bin == target_raw);
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -875,6 +956,7 @@ int main() {
     test_patch_sheet_skips_placeholder();
     test_bntx_rename_and_vfs_aliases();
     test_voice_index_patches();
+    test_zstd_deltas();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -29,6 +29,8 @@ Each release is built for one game version (noted in the release); other version
   internal texture name in memory (`bntx_aliases`), avoiding duplicated textures or audio files on disk.
 - **Incremental voice stream index (`voice_index_patches`).** Manifests can register new audio clips into
   `Sound/V_*.bin` stream indices at runtime instead of shipping full copies of the index files.
+- **Zstd prefix deltas (`zstd_deltas`).** Manifests can ship prefix-compressed delta files against a shared base
+  asset and reconstruct the target file (optionally re-compressed as `.zst`) on the fly in memory.
 - **Vanilla data stays intact.** New table rows are appended; existing rows and indices are never moved.
 - **No game file changes.** The default loader is a small `main` IPS that loads `runtime_patcher.nro` through
   the game's own `nn::ro`. A static `subsdk9` loader is available as a fallback.
