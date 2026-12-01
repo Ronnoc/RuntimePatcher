@@ -24,6 +24,9 @@ Each release is built for one game version (noted in the release); other version
   supported). At runtime `Job.bin`, `Skill.bin`, `AssetTable.bin`,
   `Msg/<lang>/*.msbt.zst` and `Layout/Textures/Icon_*.arc.zst` are read from the active RomFS (including any
   other mod's replacement files), patched and served from memory.
+- **Asset deduplication (`file_aliases` & `bntx_aliases`).** Manifests can map multiple virtual RomFS paths to a
+  single shared source file (`file_aliases`), or share one standalone `.bntx`/`.bntx.zst` while renaming its
+  internal texture name in memory (`bntx_aliases`), avoiding duplicated textures or audio files on disk.
 - **Vanilla data stays intact.** New table rows are appended; existing rows and indices are never moved.
 - **No game file changes.** The default loader is a small `main` IPS that loads `runtime_patcher.nro` through
   the game's own `nn::ro`. A static `subsdk9` loader is available as a fallback.

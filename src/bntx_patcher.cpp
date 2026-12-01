@@ -419,155 +419,99 @@ std::vector<uint8_t> build_sarc(const std::vector<uint8_t>& bntx_bytes) {
     return out;
 }
 
-}  // namespace
+struct StrEntry {
+    int64_t pos = 0;
+    std::string str;
+};
 
-std::vector<uint8_t> swizzle_rgba_switch2(const uint8_t* linear_rgba, int width, int height, int block_height_log2) {
-    int bpp = 4;
-    std::vector<uint8_t> swizzled(static_cast<size_t>(width * height * bpp), 0);
-    for (int y = 0; y < height; y++) {
-        for (int x = 0; x < width; x++) {
-            int addr = block_linear_offset(x * bpp, y, width * bpp, block_height_log2);
-            int src_off = (y * width + x) * bpp;
-            if (addr >= 0 && static_cast<size_t>(addr + bpp) <= swizzled.size()) {
-                std::memcpy(swizzled.data() + addr, linear_rgba + src_off, static_cast<size_t>(bpp));
-            }
-        }
-    }
-    return swizzled;
-}
-
-std::vector<uint8_t> swizzle_bc7_switch2(const uint8_t* linear_bc7, int width, int height, int block_height_log2) {
-    int bw = (width + 3) / 4;
-    int bh = (height + 3) / 4;
-    int max_addr = 0;
-    for (int by = 0; by < bh; by++) {
-        for (int bx = 0; bx < bw; bx++) {
-            int addr = block_linear_offset(bx * 16, by, bw * 16, block_height_log2);
-            if (addr + 16 > max_addr) max_addr = addr + 16;
-        }
-    }
-    size_t buf_size = static_cast<size_t>(round_up(max_addr, 512));
-    std::vector<uint8_t> swizzled(buf_size, 0);
-    for (int by = 0; by < bh; by++) {
-        for (int bx = 0; bx < bw; bx++) {
-            int off = block_linear_offset(bx * 16, by, bw * 16, block_height_log2);
-            int src_off = (by * bw + bx) * 16;
-            std::memcpy(swizzled.data() + off, linear_bc7 + src_off, 16);
-        }
-    }
-    return swizzled;
-}
-
-bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
-                             const std::vector<BntxTexturePatch>& patches,
-                             std::vector<uint8_t>& output_arc_zst,
-                             std::string* err) {
-    if (patches.empty()) {
-        output_arc_zst = input_arc_zst;
-        return true;
-    }
-
-    std::vector<uint8_t> arc_data;
-    if (!zstd_decompress(input_arc_zst.data(), input_arc_zst.size(), arc_data, err)) return false;
-    if (arc_data.size() < 0x20 || std::memcmp(arc_data.data(), "SARC", 4) != 0) {
-        if (err) *err = "Invalid SARC header in .arc.zst";
-        return false;
-    }
-    uint32_t data_offset = u32_le(arc_data.data() + 0x0C);
-    if (data_offset >= arc_data.size()) {
-        if (err) *err = "Invalid SARC data_offset";
-        return false;
-    }
-
-    const uint8_t* bntx = arc_data.data() + data_offset;
-    size_t bntx_len = arc_data.size() - data_offset;
-    if (bntx_len < 64 || std::memcmp(bntx, "BNTX\0\0\0\0", 8) != 0) {
-        if (err) *err = "Invalid BNTX magic inside SARC";
-        return false;
-    }
-
-    // Parse BNTX Header
-    uint32_t file_name_addr = u32_le(bntx + 16);
-    uint16_t first_blk_addr = u16_le(bntx + 22);
-
-    // Parse TexContainer at +32
-    char target[4];
-    std::memcpy(target, bntx + 32, 4);
-    uint32_t tex_count = u32_le(bntx + 36);
-    int64_t info_ptrs_addr = s64_le(bntx + 40);
-
-    // Parse StringTable at first_blk_addr + 16
-    int64_t str_tbl_pos = static_cast<int64_t>(first_blk_addr) + 16;
-    uint32_t str_count = u32_le(bntx + static_cast<size_t>(str_tbl_pos));
-    struct StrEntry {
-        int64_t pos = 0;
-        std::string str;
-    };
+struct ParsedBntx {
+    char target[4] = {'N', 'X', ' ', ' '};
     std::vector<StrEntry> str_entries;
-    int64_t cur_str_pos = str_tbl_pos + 8;
-    for (uint32_t i = 0; i < str_count; i++) {
-        uint16_t slen = u16_le(bntx + static_cast<size_t>(cur_str_pos));
-        std::string s(reinterpret_cast<const char*>(bntx + static_cast<size_t>(cur_str_pos + 2)), slen);
-        str_entries.push_back({cur_str_pos, std::move(s)});
-        cur_str_pos += slen + 3;
-        cur_str_pos = ((cur_str_pos - 1) | 1) + 1;
-    }
+    int header_name_idx = -1;
+    std::vector<BntxTexture> textures;
 
-    auto find_str_idx_by_pos = [&](int64_t p) -> int {
+    int find_str_idx_by_pos(int64_t p) const {
         for (size_t i = 0; i < str_entries.size(); i++) {
             if (str_entries[i].pos == p) return static_cast<int>(i);
         }
         return -1;
-    };
-    auto find_str_idx_by_val = [&](const std::string& s) -> int {
+    }
+
+    int find_str_idx_by_val(const std::string& s) const {
         for (size_t i = 0; i < str_entries.size(); i++) {
             if (str_entries[i].str == s) return static_cast<int>(i);
         }
         return -1;
-    };
+    }
+};
 
-    int header_name_idx = find_str_idx_by_pos(static_cast<int64_t>(file_name_addr) - 2);
+bool is_zstd_magic(const std::vector<uint8_t>& buf) {
+    return buf.size() >= 4 && buf[0] == 0x28 && buf[1] == 0xB5 && buf[2] == 0x2F && buf[3] == 0xFD;
+}
 
-    // Parse Textures
-    std::vector<BntxTexture> textures(tex_count);
-    for (uint32_t i = 0; i < tex_count; i++) {
-        int64_t tpos = s64_le(bntx + static_cast<size_t>(info_ptrs_addr + 8 * i));
-        textures[i].load(bntx, static_cast<size_t>(tpos + 16));
-        textures[i].name_idx = find_str_idx_by_pos(textures[i].name_addr);
-        if (textures[i].name_idx >= 0) {
-            textures[i].name = str_entries[static_cast<size_t>(textures[i].name_idx)].str;
-        }
+bool parse_bntx_raw(const uint8_t* bntx, size_t bntx_len, ParsedBntx& out, std::string* err) {
+    if (bntx_len < 64 || std::memcmp(bntx, "BNTX\0\0\0\0", 8) != 0) {
+        if (err) *err = "Invalid BNTX magic";
+        return false;
     }
 
-    // Apply all texture patches (clone / update)
-    for (const auto& patch : patches) {
-        auto it_existing = std::find_if(textures.begin(), textures.end(),
-                                        [&](const BntxTexture& t) { return t.name == patch.new_name; });
-        if (it_existing != textures.end()) {
-            if (!patch.custom_swizzled_data.empty()) {
-                it_existing->data = patch.custom_swizzled_data;
-                it_existing->image_size = static_cast<uint32_t>(patch.custom_swizzled_data.size());
-            }
-            continue;
-        }
+    uint32_t file_name_addr = u32_le(bntx + 16);
+    uint16_t first_blk_addr = u16_le(bntx + 22);
 
-        auto it_src = std::find_if(textures.begin(), textures.end(),
-                                   [&](const BntxTexture& t) { return t.name == patch.clone_from_name; });
-        if (it_src == textures.end()) {
-            if (err) *err = "Source texture '" + patch.clone_from_name + "' not found in BNTX";
+    std::memcpy(out.target, bntx + 32, 4);
+    uint32_t tex_count = u32_le(bntx + 36);
+    int64_t info_ptrs_addr = s64_le(bntx + 40);
+
+    int64_t str_tbl_pos = static_cast<int64_t>(first_blk_addr) + 16;
+    if (str_tbl_pos < 0 || static_cast<size_t>(str_tbl_pos + 8) > bntx_len) {
+        if (err) *err = "Invalid BNTX string table offset";
+        return false;
+    }
+    uint32_t str_count = u32_le(bntx + static_cast<size_t>(str_tbl_pos));
+    out.str_entries.clear();
+    out.str_entries.reserve(str_count);
+    int64_t cur_str_pos = str_tbl_pos + 8;
+    for (uint32_t i = 0; i < str_count; i++) {
+        if (cur_str_pos < 0 || static_cast<size_t>(cur_str_pos + 2) > bntx_len) {
+            if (err) *err = "Truncated BNTX string table";
             return false;
         }
-
-        BntxTexture cloned = *it_src;
-        str_entries.push_back({0, patch.new_name});
-        cloned.name_idx = static_cast<int>(str_entries.size()) - 1;
-        cloned.name = patch.new_name;
-        if (!patch.custom_swizzled_data.empty()) {
-            cloned.data = patch.custom_swizzled_data;
-            cloned.image_size = static_cast<uint32_t>(patch.custom_swizzled_data.size());
+        uint16_t slen = u16_le(bntx + static_cast<size_t>(cur_str_pos));
+        if (static_cast<size_t>(cur_str_pos + 2 + slen) > bntx_len) {
+            if (err) *err = "Truncated BNTX string entry";
+            return false;
         }
-        textures.push_back(std::move(cloned));
+        std::string s(reinterpret_cast<const char*>(bntx + static_cast<size_t>(cur_str_pos + 2)), slen);
+        out.str_entries.push_back({cur_str_pos, std::move(s)});
+        cur_str_pos += slen + 3;
+        cur_str_pos = ((cur_str_pos - 1) | 1) + 1;
     }
+
+    out.header_name_idx = out.find_str_idx_by_pos(static_cast<int64_t>(file_name_addr) - 2);
+
+    out.textures.resize(tex_count);
+    for (uint32_t i = 0; i < tex_count; i++) {
+        if (info_ptrs_addr < 0 || static_cast<size_t>(info_ptrs_addr + 8 * (i + 1)) > bntx_len) {
+            if (err) *err = "Truncated BNTX texture pointer table";
+            return false;
+        }
+        int64_t tpos = s64_le(bntx + static_cast<size_t>(info_ptrs_addr + 8 * i));
+        if (tpos < 0 || static_cast<size_t>(tpos + 16 + 144) > bntx_len) {
+            if (err) *err = "Truncated BNTX BRTI header";
+            return false;
+        }
+        out.textures[i].load(bntx, static_cast<size_t>(tpos + 16));
+        out.textures[i].name_idx = out.find_str_idx_by_pos(out.textures[i].name_addr);
+        if (out.textures[i].name_idx >= 0) {
+            out.textures[i].name = out.str_entries[static_cast<size_t>(out.textures[i].name_idx)].str;
+        }
+    }
+    return true;
+}
+
+std::vector<uint8_t> serialize_bntx_raw(ParsedBntx& doc) {
+    auto& str_entries = doc.str_entries;
+    auto& textures = doc.textures;
 
     // Rebuild Patricia trie dictionary
     std::vector<std::string> all_keys;
@@ -575,7 +519,6 @@ bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
     for (const auto& t : textures) all_keys.push_back(t.name);
     std::vector<DictNodeOut> dict_nodes = build_res_dict(all_keys);
 
-    // Serialize the BNTX container
     uint32_t total_tex = static_cast<uint32_t>(textures.size());
     std::vector<RelocEntry> reloc_entries;
     reloc_entries.push_back({0x28, 2, 1, 1});
@@ -590,7 +533,8 @@ bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
         rcount -= step;
     }
 
-    uint8_t align_shift = (std::memcmp(target, "NX  ", 4) == 0 || std::memcmp(target, "Ounc", 4) == 0) ? 0x0C : 3;
+    uint8_t align_shift =
+        (std::memcmp(doc.target, "NX  ", 4) == 0 || std::memcmp(doc.target, "Ounc", 4) == 0) ? 0x0C : 3;
     int64_t new_str_tbl_pos = 0x198 + 8 * static_cast<int64_t>(total_tex) + 16;
 
     std::vector<uint8_t> str_tbl_bytes;
@@ -616,7 +560,7 @@ bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
         return str_entries[static_cast<size_t>(idx)].pos;
     };
 
-    uint32_t new_file_name_addr = static_cast<uint32_t>(get_pos_from_idx(header_name_idx) + 2);
+    uint32_t new_file_name_addr = static_cast<uint32_t>(get_pos_from_idx(doc.header_name_idx) + 2);
     uint16_t new_first_blk_addr = static_cast<uint16_t>(new_str_tbl_pos - 16);
 
     int64_t dict_unaligned_pos = new_str_tbl_pos + static_cast<int64_t>(str_tbl_bytes.size());
@@ -628,7 +572,7 @@ bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
         put_u32(tex_name_dict_bytes, dict_nodes[i].reference);
         put_u16(tex_name_dict_bytes, dict_nodes[i].left);
         put_u16(tex_name_dict_bytes, dict_nodes[i].right);
-        int s_idx = (i == 0) ? -1 : find_str_idx_by_val(dict_nodes[i].key);
+        int s_idx = (i == 0) ? -1 : doc.find_str_idx_by_val(dict_nodes[i].key);
         put_s64(tex_name_dict_bytes, get_pos_from_idx(s_idx));
     }
 
@@ -763,7 +707,7 @@ bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
 
     // Assemble fileData (TexContainer + 0x140 zero pad + infoPtrs + blocks)
     std::vector<uint8_t> file_data;
-    file_data.insert(file_data.end(), target, target + 4);
+    file_data.insert(file_data.end(), doc.target, doc.target + 4);
     put_u32(file_data, total_tex);
     put_s64(file_data, 0x198);
     put_s64(file_data, container_data_blk_addr);
@@ -798,7 +742,105 @@ bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
     put_u32(final_bntx, static_cast<uint32_t>(reloc_addr));
     put_u32(final_bntx, total_bntx_size);
     final_bntx.insert(final_bntx.end(), file_data.begin(), file_data.end());
+    return final_bntx;
+}
 
+}  // namespace
+
+std::vector<uint8_t> swizzle_rgba_switch2(const uint8_t* linear_rgba, int width, int height, int block_height_log2) {
+    int bpp = 4;
+    std::vector<uint8_t> swizzled(static_cast<size_t>(width * height * bpp), 0);
+    for (int y = 0; y < height; y++) {
+        for (int x = 0; x < width; x++) {
+            int addr = block_linear_offset(x * bpp, y, width * bpp, block_height_log2);
+            int src_off = (y * width + x) * bpp;
+            if (addr >= 0 && static_cast<size_t>(addr + bpp) <= swizzled.size()) {
+                std::memcpy(swizzled.data() + addr, linear_rgba + src_off, static_cast<size_t>(bpp));
+            }
+        }
+    }
+    return swizzled;
+}
+
+std::vector<uint8_t> swizzle_bc7_switch2(const uint8_t* linear_bc7, int width, int height, int block_height_log2) {
+    int bw = (width + 3) / 4;
+    int bh = (height + 3) / 4;
+    int max_addr = 0;
+    for (int by = 0; by < bh; by++) {
+        for (int bx = 0; bx < bw; bx++) {
+            int addr = block_linear_offset(bx * 16, by, bw * 16, block_height_log2);
+            if (addr + 16 > max_addr) max_addr = addr + 16;
+        }
+    }
+    size_t buf_size = static_cast<size_t>(round_up(max_addr, 512));
+    std::vector<uint8_t> swizzled(buf_size, 0);
+    for (int by = 0; by < bh; by++) {
+        for (int bx = 0; bx < bw; bx++) {
+            int off = block_linear_offset(bx * 16, by, bw * 16, block_height_log2);
+            int src_off = (by * bw + bx) * 16;
+            std::memcpy(swizzled.data() + off, linear_bc7 + src_off, 16);
+        }
+    }
+    return swizzled;
+}
+
+bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
+                             const std::vector<BntxTexturePatch>& patches,
+                             std::vector<uint8_t>& output_arc_zst,
+                             std::string* err) {
+    if (patches.empty()) {
+        output_arc_zst = input_arc_zst;
+        return true;
+    }
+
+    std::vector<uint8_t> arc_data;
+    if (!zstd_decompress(input_arc_zst.data(), input_arc_zst.size(), arc_data, err)) return false;
+    if (arc_data.size() < 0x20 || std::memcmp(arc_data.data(), "SARC", 4) != 0) {
+        if (err) *err = "Invalid SARC header in .arc.zst";
+        return false;
+    }
+    uint32_t data_offset = u32_le(arc_data.data() + 0x0C);
+    if (data_offset >= arc_data.size()) {
+        if (err) *err = "Invalid SARC data_offset";
+        return false;
+    }
+
+    ParsedBntx doc;
+    if (!parse_bntx_raw(arc_data.data() + data_offset, arc_data.size() - data_offset, doc, err)) {
+        return false;
+    }
+
+    // Apply all texture patches (clone / update)
+    for (const auto& patch : patches) {
+        auto it_existing = std::find_if(doc.textures.begin(), doc.textures.end(),
+                                        [&](const BntxTexture& t) { return t.name == patch.new_name; });
+        if (it_existing != doc.textures.end()) {
+            if (!patch.custom_swizzled_data.empty()) {
+                it_existing->data = patch.custom_swizzled_data;
+                it_existing->image_size = static_cast<uint32_t>(patch.custom_swizzled_data.size());
+            }
+            continue;
+        }
+
+        auto it_src = std::find_if(doc.textures.begin(), doc.textures.end(),
+                                   [&](const BntxTexture& t) { return t.name == patch.clone_from_name; });
+        if (it_src == doc.textures.end()) {
+            if (err) *err = "Source texture '" + patch.clone_from_name + "' not found in BNTX";
+            return false;
+        }
+
+        BntxTexture cloned = *it_src;
+        doc.str_entries.push_back({0, patch.new_name});
+        cloned.name_idx = static_cast<int>(doc.str_entries.size()) - 1;
+        cloned.name = patch.new_name;
+        if (!patch.custom_swizzled_data.empty()) {
+            cloned.data = patch.custom_swizzled_data;
+            cloned.image_size = static_cast<uint32_t>(patch.custom_swizzled_data.size());
+        }
+        doc.textures.push_back(std::move(cloned));
+    }
+
+    std::vector<uint8_t> final_bntx = serialize_bntx_raw(doc);
     std::vector<uint8_t> new_sarc = build_sarc(final_bntx);
     return zstd_compress(new_sarc.data(), new_sarc.size(), output_arc_zst, 3, err);
 }
@@ -813,30 +855,111 @@ bool list_sarc_bntx_textures(const std::vector<uint8_t>& input_arc_zst,
     uint32_t data_offset = u32_le(arc_data.data() + 0x0C);
     if (data_offset >= arc_data.size()) return false;
 
-    const uint8_t* bntx = arc_data.data() + data_offset;
-    uint16_t first_blk_addr = u16_le(bntx + 22);
-    uint32_t tex_count = u32_le(bntx + 36);
-    int64_t info_ptrs_addr = s64_le(bntx + 40);
+    ParsedBntx doc;
+    if (!parse_bntx_raw(arc_data.data() + data_offset, arc_data.size() - data_offset, doc, err)) return false;
+    for (const auto& t : doc.textures) out_texture_names.push_back(t.name);
+    return true;
+}
 
-    int64_t str_tbl_pos = static_cast<int64_t>(first_blk_addr) + 16;
-    uint32_t str_count = u32_le(bntx + static_cast<size_t>(str_tbl_pos));
-    std::map<int64_t, std::string> pos_to_str;
-    int64_t cur = str_tbl_pos + 8;
-    for (uint32_t i = 0; i < str_count; i++) {
-        uint16_t slen = u16_le(bntx + static_cast<size_t>(cur));
-        pos_to_str[cur] = std::string(reinterpret_cast<const char*>(bntx + static_cast<size_t>(cur + 2)), slen);
-        cur += slen + 3;
-        cur = ((cur - 1) | 1) + 1;
+bool rename_bntx_textures(const std::vector<uint8_t>& input_bntx_or_zst,
+                          const std::map<std::string, std::string>& renames,
+                          std::vector<uint8_t>& output_bntx_or_zst,
+                          std::string* err) {
+    if (renames.empty()) {
+        output_bntx_or_zst = input_bntx_or_zst;
+        return true;
     }
 
-    for (uint32_t i = 0; i < tex_count; i++) {
-        int64_t tpos = s64_le(bntx + static_cast<size_t>(info_ptrs_addr + 8 * i));
-        int64_t name_addr = s64_le(bntx + static_cast<size_t>(tpos + 16 + 80));
-        auto it = pos_to_str.find(name_addr);
-        if (it != pos_to_str.end()) {
-            out_texture_names.push_back(it->second);
+    const bool compressed = is_zstd_magic(input_bntx_or_zst);
+    std::vector<uint8_t> raw;
+    const uint8_t* bntx_ptr = input_bntx_or_zst.data();
+    size_t bntx_len = input_bntx_or_zst.size();
+    if (compressed) {
+        if (!zstd_decompress(input_bntx_or_zst.data(), input_bntx_or_zst.size(), raw, err)) return false;
+        bntx_ptr = raw.data();
+        bntx_len = raw.size();
+    }
+
+    ParsedBntx doc;
+    if (!parse_bntx_raw(bntx_ptr, bntx_len, doc, err)) return false;
+
+    // Convenience wildcard ("*" or "") for single-texture BNTX files.
+    auto wildcard_it = renames.find("*");
+    if (wildcard_it == renames.end()) wildcard_it = renames.find("");
+
+    bool any_changed = false;
+    for (size_t i = 0; i < doc.textures.size(); ++i) {
+        auto& tex = doc.textures[i];
+        std::string new_name;
+        if (auto it = renames.find(tex.name); it != renames.end()) {
+            new_name = it->second;
+        } else if (wildcard_it != renames.end() && doc.textures.size() == 1) {
+            new_name = wildcard_it->second;
+        }
+        if (new_name.empty() || new_name == tex.name) continue;
+
+        const std::string old_name = tex.name;
+        // If another texture shares this string-table slot, allocate a new slot for the renamed texture.
+        bool shared_with_other_tex = false;
+        for (size_t j = 0; j < doc.textures.size(); ++j) {
+            if (j != i && doc.textures[j].name_idx == tex.name_idx) {
+                shared_with_other_tex = true;
+                break;
+            }
+        }
+        if (tex.name_idx >= 0 && !shared_with_other_tex) {
+            doc.str_entries[static_cast<size_t>(tex.name_idx)].str = new_name;
+        } else {
+            doc.str_entries.push_back({0, new_name});
+            tex.name_idx = static_cast<int>(doc.str_entries.size()) - 1;
+        }
+        if (doc.header_name_idx >= 0 && doc.header_name_idx != tex.name_idx &&
+            doc.str_entries[static_cast<size_t>(doc.header_name_idx)].str == old_name) {
+            doc.str_entries[static_cast<size_t>(doc.header_name_idx)].str = new_name;
+        }
+        tex.name = new_name;
+        any_changed = true;
+    }
+
+    // Check for duplicate texture names after renaming (ResDict keys must be unique).
+    for (size_t i = 0; i < doc.textures.size(); ++i) {
+        for (size_t j = i + 1; j < doc.textures.size(); ++j) {
+            if (doc.textures[i].name == doc.textures[j].name) {
+                if (err) *err = "Duplicate texture name '" + doc.textures[i].name + "' after rename";
+                return false;
+            }
         }
     }
+
+    if (!any_changed) {
+        output_bntx_or_zst = input_bntx_or_zst;
+        return true;
+    }
+
+    std::vector<uint8_t> final_bntx = serialize_bntx_raw(doc);
+    if (compressed) {
+        return zstd_compress(final_bntx.data(), final_bntx.size(), output_bntx_or_zst, 1, err);
+    }
+    output_bntx_or_zst = std::move(final_bntx);
+    return true;
+}
+
+bool list_bntx_textures(const std::vector<uint8_t>& input_bntx_or_zst,
+                        std::vector<std::string>& out_texture_names,
+                        std::string* err) {
+    out_texture_names.clear();
+    const bool compressed = is_zstd_magic(input_bntx_or_zst);
+    std::vector<uint8_t> raw;
+    const uint8_t* bntx_ptr = input_bntx_or_zst.data();
+    size_t bntx_len = input_bntx_or_zst.size();
+    if (compressed) {
+        if (!zstd_decompress(input_bntx_or_zst.data(), input_bntx_or_zst.size(), raw, err)) return false;
+        bntx_ptr = raw.data();
+        bntx_len = raw.size();
+    }
+    ParsedBntx doc;
+    if (!parse_bntx_raw(bntx_ptr, bntx_len, doc, err)) return false;
+    for (const auto& t : doc.textures) out_texture_names.push_back(t.name);
     return true;
 }
 

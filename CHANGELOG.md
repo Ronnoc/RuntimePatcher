@@ -4,6 +4,12 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+- Added `file_aliases` and `bntx_aliases` manifest sections to the VFS overlay engine (plus standalone
+  `rename_bntx_textures` / `list_bntx_textures` helpers in `bntx_patcher`), allowing mods to share one source file
+  or standalone `.bntx`/`.bntx.zst` texture across many virtual paths with in-memory texture renaming instead of
+  duplicating multi-megabyte assets on disk.
+  - Switch/emulator (`nx_fs_hook.cpp`): virtual alias targets can be opened without placeholder files on disk.
+  - PC DLL (`nxmod_runtime_patcher.cpp`): `on_edit` resolves cross-file alias sources from mounted mod overlays.
 - Table patches can target a sheet by name: `"sheet_name"` (matched against the sheet's name) wins over the
   numeric `"sheet"`. A numeric `"sheet"` now skips unnamed, empty placeholder sheets, so a table that another mod
   rewrote with an extra sheet no longer sends patches to the wrong sheet.

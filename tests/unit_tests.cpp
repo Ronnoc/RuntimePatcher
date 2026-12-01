@@ -593,6 +593,181 @@ static void test_patch_sheet_skips_placeholder() {
     CHECK(resolve_patch_sheet(sheets, 0, "missing") == nullptr);
 }
 
+static std::vector<uint8_t> make_minimal_bntx(const std::vector<std::string>& tex_names,
+                                            const std::vector<uint8_t>& pixel_payload) {
+    // Build a valid minimal standalone BNTX with target "Ounc" and 1 mip per texture.
+    auto put16 = [](std::vector<uint8_t>& b, uint16_t v) {
+        uint8_t t[2];
+        std::memcpy(t, &v, 2);
+        b.insert(b.end(), t, t + 2);
+    };
+    auto put32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        uint8_t t[4];
+        std::memcpy(t, &v, 4);
+        b.insert(b.end(), t, t + 4);
+    };
+    auto put64 = [](std::vector<uint8_t>& b, int64_t v) {
+        uint8_t t[8];
+        std::memcpy(t, &v, 8);
+        b.insert(b.end(), t, t + 8);
+    };
+
+    const uint32_t n = static_cast<uint32_t>(tex_names.size());
+    const int64_t str_tbl_pos = 0x198 + 8 * static_cast<int64_t>(n) + 16;
+    std::vector<uint8_t> str_tbl;
+    put32(str_tbl, n);
+    put32(str_tbl, 0);
+    std::vector<int64_t> str_pos;
+    int64_t cur = str_tbl_pos + 8;
+    for (const auto& s : tex_names) {
+        str_pos.push_back(cur);
+        put16(str_tbl, static_cast<uint16_t>(s.size()));
+        str_tbl.insert(str_tbl.end(), s.begin(), s.end());
+        str_tbl.push_back(0);
+        cur += static_cast<int64_t>(s.size()) + 3;
+        int64_t aligned = ((cur - 1) | 1) + 1;
+        str_tbl.insert(str_tbl.end(), static_cast<size_t>(aligned - cur), 0);
+        cur = aligned;
+    }
+
+    int64_t info_pos = ((cur + 7) & ~7LL);
+    std::vector<uint8_t> pad_to_info(static_cast<size_t>(info_pos - cur), 0);
+    int64_t data_pos = (info_pos + static_cast<int64_t>(n) * (0x2A0 + 8) + 0xFFF) & ~0xFFFLL;
+
+    std::vector<uint8_t> buf;
+    buf.resize(static_cast<size_t>(data_pos) + static_cast<size_t>(n) * pixel_payload.size(), 0);
+    std::memcpy(buf.data(), "BNTX\0\0\0\0", 8);
+    auto set32 = [&](size_t off, uint32_t v) { std::memcpy(buf.data() + off, &v, 4); };
+    auto set16 = [&](size_t off, uint16_t v) { std::memcpy(buf.data() + off, &v, 2); };
+    auto set64 = [&](size_t off, int64_t v) { std::memcpy(buf.data() + off, &v, 8); };
+
+    set32(8, 0x40101);
+    set16(12, 0xFEFF);
+    buf[14] = 0x0C;
+    buf[15] = 0x40;
+    set32(16, static_cast<uint32_t>(str_pos[0] + 2));
+    set16(22, static_cast<uint16_t>(str_tbl_pos - 16));
+    set32(28, static_cast<uint32_t>(buf.size()));
+
+    std::memcpy(buf.data() + 32, "Ounc", 4);
+    set32(36, n);
+    set64(40, 0x198);
+
+    std::memcpy(buf.data() + static_cast<size_t>(str_tbl_pos - 16), "_STR", 4);
+    std::memcpy(buf.data() + static_cast<size_t>(str_tbl_pos), str_tbl.data(), str_tbl.size());
+    (void)pad_to_info;
+
+    for (uint32_t i = 0; i < n; ++i) {
+        int64_t brti = info_pos + static_cast<int64_t>(i) * (0x2A0 + 8);
+        set64(0x198 + 8 * i, brti);
+        std::memcpy(buf.data() + static_cast<size_t>(brti), "BRTI", 4);
+        size_t t = static_cast<size_t>(brti + 16);
+        set16(t + 6, 1);  // num_mips
+        set16(t + 8, 1);  // num_samples
+        set32(t + 12, 0x2001);
+        set32(t + 20, 64);
+        set32(t + 24, 64);
+        set32(t + 28, 1);
+        set32(t + 32, 1);
+        set32(t + 64, static_cast<uint32_t>(pixel_payload.size()));
+        set32(t + 68, 512);
+        set64(t + 80, str_pos[i]);
+        int64_t ptrs = static_cast<int64_t>(t) + 0x290;
+        set64(t + 96, ptrs);
+        int64_t pix_off = data_pos + static_cast<int64_t>(i) * static_cast<int64_t>(pixel_payload.size());
+        set64(static_cast<size_t>(ptrs), pix_off);
+        std::memcpy(buf.data() + static_cast<size_t>(pix_off), pixel_payload.data(), pixel_payload.size());
+    }
+    return buf;
+}
+
+static void test_bntx_rename_and_vfs_aliases() {
+    std::vector<uint8_t> payload(512);
+    for (size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<uint8_t>((i * 37) & 0xFF);
+
+    // 1. Standalone raw BNTX: wildcard rename (same length and longer name)
+    std::vector<uint8_t> raw_bntx = make_minimal_bntx({"tex0"}, payload);
+    std::vector<uint8_t> out_same, out_long;
+    std::string err;
+    CHECK(rename_bntx_textures(raw_bntx, {{"*", "tex1"}}, out_same, &err));
+    std::vector<std::string> names;
+    CHECK(list_bntx_textures(out_same, names, &err) && names.size() == 1 && names[0] == "tex1");
+
+    CHECK(rename_bntx_textures(raw_bntx, {{"*", "long_texture_name_01"}}, out_long, &err));
+    CHECK(list_bntx_textures(out_long, names, &err) && names.size() == 1 && names[0] == "long_texture_name_01");
+
+    // 2. Zstd-compressed standalone .bntx.zst preserves zstd framing
+    std::vector<uint8_t> zst_bntx, out_zst;
+    CHECK(zstd_compress(raw_bntx.data(), raw_bntx.size(), zst_bntx, 3, &err));
+    CHECK(rename_bntx_textures(zst_bntx, {{"*", "tex2"}}, out_zst, &err));
+    CHECK(out_zst.size() >= 4 && out_zst[0] == 0x28 && out_zst[1] == 0xB5 && out_zst[2] == 0x2F && out_zst[3] == 0xFD);
+    CHECK(list_bntx_textures(out_zst, names, &err) && names.size() == 1 && names[0] == "tex2");
+
+    // 3. Multi-texture BNTX selective rename + duplicate collision rejection
+    std::vector<uint8_t> multi = make_minimal_bntx({"tex_a", "tex_b"}, payload);
+    std::vector<uint8_t> multi_out;
+    CHECK(rename_bntx_textures(multi, {{"tex_a", "tex_x"}}, multi_out, &err));
+    CHECK(list_bntx_textures(multi_out, names, &err) && names.size() == 2 && names[0] == "tex_x" && names[1] == "tex_b");
+    CHECK(!rename_bntx_textures(multi, {{"tex_a", "tex_b"}}, multi_out, &err));
+
+    // 4. VFS overlay plan + synthesize for file_aliases and bntx_aliases
+    const std::string mod_json = R"({
+        "id": "alias_test",
+        "enabled": true,
+        "file_aliases": {
+            "Audio/B.opus": "/Audio/A.opus"
+        },
+        "bntx_aliases": {
+            "/Textures/tex1.bntx.zst": {
+                "source": "/Textures/tex0.bntx.zst",
+                "rename_texture": "tex1"
+            }
+        }
+    })";
+    std::map<std::string, std::vector<uint8_t>> host_files;
+    host_files["/mod/GameData/Classes/alias_test.json"].assign(mod_json.begin(), mod_json.end());
+    std::map<std::string, std::vector<HostDirEntry>> host_dirs;
+    host_dirs["/mod/GameData/Classes"] = {{"alias_test.json", false}};
+
+    HostFs fs;
+    fs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+        auto it = host_files.find(p);
+        if (it == host_files.end()) return false;
+        out = it->second;
+        return true;
+    };
+    fs.list_dir = [&](const std::string& d, std::vector<HostDirEntry>& out) {
+        auto it = host_dirs.find(d);
+        if (it == host_dirs.end()) return false;
+        out = it->second;
+        return true;
+    };
+
+    VfsOverlayPlan plan;
+    CHECK(plan_vfs_overlays({"/mod"}, fs, plan, &err));
+    CHECK(plan.targets("/Audio/B.opus"));
+    CHECK(plan.targets("/Textures/tex1.bntx.zst"));
+
+    const std::vector<uint8_t> opus_bytes = {1, 2, 3, 4, 5, 6, 7, 8};
+    auto read_base = [&](const std::string& vp, std::vector<uint8_t>& out) {
+        if (vp == "/Audio/A.opus") {
+            out = opus_bytes;
+            return true;
+        }
+        if (vp == "/Textures/tex0.bntx.zst") {
+            out = zst_bntx;
+            return true;
+        }
+        return false;
+    };
+
+    std::vector<uint8_t> synth_opus, synth_bntx;
+    CHECK(synthesize_vfs_file(plan, "/Audio/B.opus", read_base, synth_opus, &err));
+    CHECK(synth_opus == opus_bytes);
+    CHECK(synthesize_vfs_file(plan, "/Textures/tex1.bntx.zst", read_base, synth_bntx, &err));
+    CHECK(list_bntx_textures(synth_bntx, names, &err) && names.size() == 1 && names[0] == "tex1");
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -605,6 +780,7 @@ int main() {
     test_vfs_overlay_discovery();
     test_service_registry();
     test_patch_sheet_skips_placeholder();
+    test_bntx_rename_and_vfs_aliases();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

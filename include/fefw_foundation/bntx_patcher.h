@@ -3,6 +3,7 @@
 #pragma once
 
 #include <cstdint>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -35,5 +36,19 @@ bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
 bool list_sarc_bntx_textures(const std::vector<uint8_t>& input_arc_zst,
                              std::vector<std::string>& out_texture_names,
                              std::string* err = nullptr);
+
+// Renames textures inside a standalone BNTX container (either raw BNTX or zstd-compressed .bntx.zst).
+// `renames` maps old texture name -> new texture name. As a convenience for single-texture BNTX files,
+// a key of "*" (or "") renames the sole texture to the mapped value. If the BNTX header file name matched
+// the renamed texture's old name, it is updated too. Preserves whether the input was zstd-compressed.
+bool rename_bntx_textures(const std::vector<uint8_t>& input_bntx_or_zst,
+                          const std::map<std::string, std::string>& renames,
+                          std::vector<uint8_t>& output_bntx_or_zst,
+                          std::string* err = nullptr);
+
+// Inspects a standalone BNTX container (raw BNTX or zstd-compressed .bntx.zst) and returns its texture names.
+bool list_bntx_textures(const std::vector<uint8_t>& input_bntx_or_zst,
+                        std::vector<std::string>& out_texture_names,
+                        std::string* err = nullptr);
 
 }  // namespace fefw_foundation

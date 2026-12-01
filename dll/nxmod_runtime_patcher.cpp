@@ -36,7 +36,8 @@ namespace {
 // ------------------------------------------------------------------------------------------------
 const NxModApi* g_api = nullptr;
 fefw_foundation::VfsOverlayPlan* g_plan = nullptr;
-std::deque<std::string> g_targets;  // stable storage: the user pointer of an edit is its virtual path
+std::vector<std::string> g_overlays;  // <mod_folder>/romfs in load order (last = highest priority)
+std::deque<std::string> g_targets;    // stable storage: the user pointer of an edit is its virtual path
 
 void logv(int level, const char* fmt, va_list ap) {
     if (!g_api || !g_api->log) return;
@@ -104,9 +105,16 @@ bool host_list(const std::string& dir, std::vector<fefw_foundation::HostDirEntry
 void on_edit(const NxModFile* file, void* user) {
     const std::string& vpath = *static_cast<const std::string*>(user);
     auto read_base = [&](const std::string& vp, std::vector<uint8_t>& out) {
-        if (vp != vpath || !file->data) return false;
-        out.assign(file->data, file->data + file->size);
-        return true;
+        if (vp == vpath && file->data) {
+            out.assign(file->data, file->data + file->size);
+            return true;
+        }
+        // Cross-file lookup (e.g. file_aliases / bntx_aliases): search mod overlays from highest priority first.
+        std::string rel = (!vp.empty() && vp[0] == '/') ? vp : ("/" + vp);
+        for (auto it = g_overlays.rbegin(); it != g_overlays.rend(); ++it) {
+            if (host_read(*it + rel, out)) return true;
+        }
+        return host_read(rel.substr(1), out);
     };
     std::vector<uint8_t> out;
     std::string err;
@@ -423,9 +431,9 @@ NXMOD_EXPORT int nxmod_early(const NxModApi* api, const char* mod_dir) {
     g_api = api;
     logf(2, "FEFW RuntimePatcher %s", FEFW_VERSION);
 
-    std::vector<std::string> overlays;
+    g_overlays.clear();
     for (uint32_t i = 0, n = api->mod_count(); i < n; ++i) {
-        if (const char* f = api->mod_folder(i)) overlays.push_back(std::string(f) + "/romfs");
+        if (const char* f = api->mod_folder(i)) g_overlays.push_back(std::string(f) + "/romfs");
     }
     fefw_foundation::HostFs fs;
     fs.read_file = host_read;
@@ -433,7 +441,7 @@ NXMOD_EXPORT int nxmod_early(const NxModApi* api, const char* mod_dir) {
 
     g_plan = new fefw_foundation::VfsOverlayPlan();
     std::string err;
-    if (!fefw_foundation::plan_vfs_overlays(overlays, fs, *g_plan, &err)) {
+    if (!fefw_foundation::plan_vfs_overlays(g_overlays, fs, *g_plan, &err)) {
         logf(0, "planning failed: %s", err.empty() ? "unknown error" : err.c_str());
         return 1;
     }

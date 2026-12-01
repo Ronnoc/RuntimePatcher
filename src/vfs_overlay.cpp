@@ -1107,6 +1107,19 @@ bool apply_vfs_overlays(const std::vector<std::string>& overlay_dirs,
 }
 #endif
 
+struct BntxAliasSpec {
+    std::string source;
+    std::map<std::string, std::string> renames;
+};
+
+std::string normalize_vpath(std::string p) {
+    for (char& c : p) {
+        if (c == '\\') c = '/';
+    }
+    if (!p.empty() && p[0] != '/') p.insert(p.begin(), '/');
+    return p;
+}
+
 struct VfsOverlayPlan::Impl {
     std::vector<DiscoveredMod> mods;
     bool touches_job = false;
@@ -1122,6 +1135,10 @@ struct VfsOverlayPlan::Impl {
     std::map<std::string, std::map<std::string, MsbtAtrSpec>> msbt_atr;
     // Generic texture additions to SARC/BNTX archives: vpath -> patches
     std::map<std::string, std::vector<BntxTexturePatch>> bntx_patches;
+    // Generic pass-through file aliases: target_vpath -> source_vpath
+    std::map<std::string, std::string> file_aliases;
+    // Standalone BNTX (.bntx / .bntx.zst) aliases with optional texture renaming: target_vpath -> spec
+    std::map<std::string, BntxAliasSpec> bntx_aliases;
 };
 
 bool VfsOverlayPlan::targets(const std::string& vpath) const { return target_paths.count(vpath) != 0; }
@@ -1275,6 +1292,46 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
             }
         }
 
+        // Generic pass-through file aliases:
+        // "file_aliases": { "/Path/To/Alias.bin": "/Path/To/Source.bin" }
+        if (const auto* fa = m.manifest.get("file_aliases"); fa && fa->is_obj()) {
+            for (const auto& [target_raw, src_val] : fa->obj_val) {
+                if (!src_val.is_str() || target_raw.empty() || src_val.str_val.empty()) continue;
+                std::string target = normalize_vpath(target_raw);
+                std::string src = normalize_vpath(src_val.str_val);
+                if (target != src) I.file_aliases[target] = std::move(src);
+            }
+        }
+
+        // Standalone BNTX (.bntx / .bntx.zst) aliases with optional texture renaming:
+        // "bntx_aliases": {
+        //   "/Path/Alias.bntx.zst": { "source": "/Path/Base.bntx.zst", "rename_texture": "Alias" },
+        //   "/Path/Multi.bntx.zst": { "source": "/Path/Base.bntx.zst", "renames": { "old": "new" } }
+        // }
+        if (const auto* ba = m.manifest.get("bntx_aliases"); ba && ba->is_obj()) {
+            for (const auto& [target_raw, spec_val] : ba->obj_val) {
+                if (target_raw.empty()) continue;
+                BntxAliasSpec spec;
+                if (spec_val.is_str()) {
+                    spec.source = normalize_vpath(spec_val.str_val);
+                } else if (spec_val.is_obj()) {
+                    spec.source = normalize_vpath(spec_val.str_or("source"));
+                    std::string single = spec_val.str_or("rename_texture");
+                    if (!single.empty()) spec.renames["*"] = single;
+                    if (const auto* rn = spec_val.get("renames"); rn && rn->is_obj()) {
+                        for (const auto& [old_k, new_v] : rn->obj_val) {
+                            if (new_v.is_str() && !new_v.str_val.empty()) {
+                                spec.renames[old_k] = new_v.str_val;
+                            }
+                        }
+                    }
+                }
+                if (!spec.source.empty()) {
+                    I.bntx_aliases[normalize_vpath(target_raw)] = std::move(spec);
+                }
+            }
+        }
+
         collect_localization_entries(m.manifest, lang_to_job_msgs, lang_to_skill_msgs);
     }
 
@@ -1293,6 +1350,8 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
     if (!job_icon_patches.empty()) T.insert("/Layout/Textures/Icon_Job.arc.zst");
     if (!skill_icon_patches.empty()) T.insert("/Layout/Textures/Icon_Skill.arc.zst");
     for (const auto& kv : I.bntx_patches) T.insert(kv.first);
+    for (const auto& kv : I.file_aliases) T.insert(kv.first);
+    for (const auto& kv : I.bntx_aliases) T.insert(kv.first);
     return true;
 }
 
@@ -1405,6 +1464,29 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
         if (read_base_file(vpath, base) && patch_sarc_bntx_archive(base, textures, patched, err)) {
             out = std::move(patched);
             have = true;
+        }
+    }
+
+    // 7. pass-through file aliases
+    if (!have) {
+        if (auto fa = I.file_aliases.find(vpath); fa != I.file_aliases.end()) {
+            std::vector<uint8_t> src_bytes;
+            if (read_base_file(fa->second, src_bytes)) {
+                out = std::move(src_bytes);
+                have = true;
+            }
+        }
+    }
+
+    // 8. standalone BNTX aliases (with optional in-memory texture renaming)
+    if (!have) {
+        if (auto ba = I.bntx_aliases.find(vpath); ba != I.bntx_aliases.end()) {
+            std::vector<uint8_t> src_bytes, renamed;
+            if (read_base_file(ba->second.source, src_bytes) &&
+                rename_bntx_textures(src_bytes, ba->second.renames, renamed, err)) {
+                out = std::move(renamed);
+                have = true;
+            }
         }
     }
     return have;

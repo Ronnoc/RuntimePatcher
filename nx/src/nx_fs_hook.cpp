@@ -264,9 +264,11 @@ uint64_t fnv1a_cstr(const char* s) {
 struct OpenSynth {
     void* handle;
     SynthFile* data;
+    bool is_virtual;
 };
 constexpr int kMaxOpenSynth = 64;
 OpenSynth g_open[kMaxOpenSynth];
+uint8_t g_virtual_handle_tags[kMaxOpenSynth];  // unique non-null handle addresses for virtual-only files
 volatile int g_open_lock = 0;
 volatile int g_open_count = 0;
 
@@ -291,6 +293,7 @@ bool register_open(FileHandle h, SynthFile* data) {
         if (!e.data) {
             e.handle = h.handle;
             e.data = data;
+            e.is_virtual = false;
             __atomic_add_fetch(&g_open_count, 1, __ATOMIC_RELEASE);
             ok = true;
             break;
@@ -300,15 +303,37 @@ bool register_open(FileHandle h, SynthFile* data) {
     return ok;
 }
 
-SynthFile* unregister_open(FileHandle h) {
+bool register_virtual_open(FileHandle* out, SynthFile* data) {
+    bool ok = false;
+    spin_lock(&g_open_lock);
+    for (int i = 0; i < kMaxOpenSynth; ++i) {
+        if (!g_open[i].data) {
+            void* vh = &g_virtual_handle_tags[i];
+            g_open[i].handle = vh;
+            g_open[i].data = data;
+            g_open[i].is_virtual = true;
+            out->handle = vh;
+            __atomic_add_fetch(&g_open_count, 1, __ATOMIC_RELEASE);
+            ok = true;
+            break;
+        }
+    }
+    spin_unlock(&g_open_lock);
+    return ok;
+}
+
+SynthFile* unregister_open(FileHandle h, bool* out_is_virtual) {
+    if (out_is_virtual) *out_is_virtual = false;
     if (__atomic_load_n(&g_open_count, __ATOMIC_ACQUIRE) == 0) return nullptr;
     SynthFile* found = nullptr;
     spin_lock(&g_open_lock);
     for (auto& e : g_open) {
         if (e.data && e.handle == h.handle) {
             found = e.data;
+            if (out_is_virtual) *out_is_virtual = e.is_virtual;
             e.data = nullptr;
             e.handle = nullptr;
+            e.is_virtual = false;
             __atomic_sub_fetch(&g_open_count, 1, __ATOMIC_RELEASE);
             break;
         }
@@ -554,6 +579,18 @@ FEFW_EXPORT Result OpenFile(FileHandle* out, const char* path, int mode) {
                 }
             }
         }
+    } else if (r != kResultSuccess && in_mount && is_target_cstr(mount_ptr, mount_len, vpath_ptr)) {
+        // Virtual-only target (e.g. file_aliases / bntx_aliases with no placeholder on disk).
+        std::string vpath(vpath_ptr);
+        if (SynthFile* f = acquire_synth(*g_overlay_mount, vpath)) {
+            if (register_virtual_open(out, f)) {
+                fefw_nx::note_game_file(vpath_ptr);
+                fefw_nx::log("serving virtual synthesized %s", path);
+                return kResultSuccess;
+            }
+            fefw_nx::log("too many open synthesized files: virtual %s failed", path);
+            release_synth(f);
+        }
     }
     return r;
 }
@@ -593,8 +630,9 @@ FEFW_EXPORT Result GetFileSize(int64_t* out, FileHandle h) {
 }
 
 FEFW_EXPORT void CloseFile(FileHandle h) {
-    if (SynthFile* f = unregister_open(h)) release_synth(f);
-    if (ensure_real()) g_real.CloseFile(h);
+    bool is_virtual = false;
+    if (SynthFile* f = unregister_open(h, &is_virtual)) release_synth(f);
+    if (!is_virtual && ensure_real()) g_real.CloseFile(h);
 }
 
 #if FEFW_NX_NRO
