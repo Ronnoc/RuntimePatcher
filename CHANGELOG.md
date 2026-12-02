@@ -4,6 +4,9 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+- Fixed `build_emulator_mod.py` staging for virtual VFS targets (`file_aliases`, `bntx_aliases`, `zstd_deltas`):
+  emit 0-byte placeholder files in staged `<pkg>/romfs/` so PC recompilation runtimes (`edit_file`) and Switch
+  `nn::fs::GetEntryType` probes see the target paths and invoke RuntimePatcher synthesis.
 - Added `zstd_deltas` manifest section to the VFS overlay engine (plus `zstd_decompress_with_prefix` /
   `zstd_compress_with_prefix` helpers), allowing mods to ship zstd prefix-compressed deltas against a shared
   base asset instead of duplicating shared geometry/textures across dozens of `.bfres.zst` files.

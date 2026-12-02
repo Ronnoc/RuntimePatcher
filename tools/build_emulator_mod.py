@@ -614,6 +614,33 @@ def _write_overlay_manifest(m, classes_dir):
         f.write(text)
 
 
+def _emit_virtual_placeholders(m, pkg_romfs):
+    """Create 0-byte placeholder files in `<pkg>/romfs/` for every virtual VFS target
+    (`file_aliases`, `bntx_aliases`, `zstd_deltas`) that is not already on disk.
+
+    PC recompilation runtimes only invoke `edit_file` callbacks for paths present in the base
+    RomFS or a mod's `romfs/` overlay tree, and Switch titles that probe `nn::fs::GetEntryType`
+    before `OpenFile` also require an entry to exist. At runtime, RuntimePatcher replaces the
+    0-byte placeholder in memory with the synthesized bytes.
+    """
+    targets = set()
+    for key in ("file_aliases", "bntx_aliases", "zstd_deltas"):
+        section = m.get(key)
+        if isinstance(section, dict):
+            targets.update(k for k in section if isinstance(k, str) and k)
+    created = 0
+    for vpath in sorted(targets):
+        rel = vpath.lstrip("/")
+        if not rel:
+            continue
+        dst = os.path.join(pkg_romfs, *rel.split("/"))
+        if not os.path.exists(dst):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            open(dst, "wb").close()
+            created += 1
+    return created
+
+
 def build_mods():
     built = []
     for m in discover_mods():
@@ -635,6 +662,7 @@ def build_mods():
         own_romfs = os.path.join(m["_mod_dir"], "romfs")
         if os.path.isdir(own_romfs):
             shutil.copytree(own_romfs, os.path.join(pkg, "romfs"), dirs_exist_ok=True)
+        placeholders = _emit_virtual_placeholders(m, os.path.join(pkg, "romfs"))
         res_src = os.path.join(m["_mod_dir"], "resources")
         if os.path.isdir(res_src) and os.path.isdir(classes_dir):  # resources/*.swizzled (icons, faces, ...)
             for fn in os.listdir(res_src):
@@ -643,7 +671,8 @@ def build_mods():
                     shutil.copy2(os.path.join(res_src, fn), os.path.join(classes_dir, "resources", fn))
         files = sorted(os.path.relpath(p, pkg) for p in glob.glob(os.path.join(pkg, "**", "*"), recursive=True)
                        if os.path.isfile(p))
-        print(f"[+] {pkg_name}: {len(files)} file(s), romfs only (requires {FOUNDATION_PKG})")
+        extra = f", {placeholders} virtual placeholder(s)" if placeholders else ""
+        print(f"[+] {pkg_name}: {len(files)} file(s){extra}, romfs only (requires {FOUNDATION_PKG})")
         built.append(pkg_name)
     return built
 
