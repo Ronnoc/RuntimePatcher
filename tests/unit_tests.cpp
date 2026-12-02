@@ -105,6 +105,24 @@ static void test_upsert_appends() {
     std::vector<uint8_t> bytes;
     CHECK(roundtrip({t}, out, bytes));
     CHECK(out.size() == 1 && out[0].rows.size() == 3);
+
+    // Cloning an earlier row must NOT copy its header `line`: appended rows stay strictly past
+    // the highest existing line so loaders that sort by `line` do not split adjacent rows.
+    GameTable t2 = make_table();
+    t2.rows[0].line = 0x00060000;
+    t2.rows[1].line = 0x00070000;
+    TableRow& c1 = t2.upsert_keyed_row("UID_CLONE_1", "UID_A");
+    TableRow& c2 = t2.upsert_keyed_row("UID_CLONE_2", "UID_A");
+    CHECK(c1.line == 0x00080000);
+    CHECK(c2.line == 0x00090000);
+    std::vector<GameTable> out2;
+    std::vector<uint8_t> bytes2;
+    CHECK(roundtrip({t2}, out2, bytes2));
+    CHECK(out2.size() == 1 && out2[0].rows.size() == 4);
+    CHECK(out2[0].rows[0].line == 0x00060000);
+    CHECK(out2[0].rows[1].line == 0x00070000);
+    CHECK(out2[0].rows[2].line == 0x00080000);
+    CHECK(out2[0].rows[3].line == 0x00090000);
 }
 
 static void test_is_table_rejects_garbage() {

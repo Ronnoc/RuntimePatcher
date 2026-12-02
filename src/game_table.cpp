@@ -464,18 +464,23 @@ TableRow& GameTable::upsert_keyed_row(const std::string& key, const std::string&
     if (auto* existing = find_row(key)) {
         return *existing;
     }
+    int max_line = 0;
+    for (const auto& r : rows) {
+        if (r.line > max_line) max_line = r.line;
+    }
     TableRow new_row;
     new_row.key = key;
     new_row.group = key;
     new_row.index = static_cast<int>(rows.size());
     new_row.header_index = static_cast<int>(rows.size());
     new_row.header_count = 1;
-    new_row.line = rows.empty() ? 0 : rows.back().line;
+    // Assign a line strictly past all existing rows (never proto->line) so loaders that order rows
+    // by header `line` keep appended rows at the end instead of interleaving them into existing chains.
+    new_row.line = max_line > 0 ? (max_line + 0x10000) : 0;
 
     const TableRow* proto = !clone_from_key.empty() ? find_row(clone_from_key) : nullptr;
     if (proto) {
         new_row.values = proto->values;
-        new_row.line = proto->line;
     } else {
         new_row.values.resize(fields.size(), TableValue::make_null());
     }
