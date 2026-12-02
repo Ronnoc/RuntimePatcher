@@ -4,6 +4,10 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+- Added automatic main-worktree fallback for gitignored `romfs/` assets in `build_emulator_mod.py`:
+  when building from a linked git worktree, gitignored files under `romfs/` in the main checkout are
+  staged into `<pkg>/romfs/` unless already present in the worktree (tracked deletions/edits in the
+  worktree are never overwritten).
 - Fixed `build_emulator_mod.py` staging for virtual VFS targets (`file_aliases`, `bntx_aliases`, `zstd_deltas`):
   emit 0-byte placeholder files in staged `<pkg>/romfs/` so PC recompilation runtimes (`edit_file`) and Switch
   `nn::fs::GetEntryType` probes see the target paths and invoke RuntimePatcher synthesis.

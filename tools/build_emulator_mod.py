@@ -641,6 +641,77 @@ def _emit_virtual_placeholders(m, pkg_romfs):
     return created
 
 
+_WORKTREE_ROOT_CACHE = {}
+
+
+def _find_git_main_worktree(path):
+    """If `path` lives inside a linked git worktree, return `(worktree_root, main_root)`.
+    Otherwise return `(None, None)`. Results are cached per directory."""
+    key = os.path.normcase(os.path.abspath(path))
+    if key in _WORKTREE_ROOT_CACHE:
+        return _WORKTREE_ROOT_CACHE[key]
+    res = (None, None)
+    try:
+        top = subprocess.check_output(
+            ["git", "-C", path, "rev-parse", "--show-toplevel"],
+            stderr=subprocess.DEVNULL, text=True,
+        ).strip()
+        common = subprocess.check_output(
+            ["git", "-C", path, "rev-parse", "--git-common-dir"],
+            stderr=subprocess.DEVNULL, text=True,
+        ).strip()
+        if top and common:
+            wt_root = os.path.abspath(top)
+            common_abs = os.path.abspath(os.path.join(path, common))
+            main_root = os.path.dirname(common_abs)
+            if os.path.normcase(main_root) != os.path.normcase(wt_root) and os.path.isdir(main_root):
+                res = (wt_root, main_root)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    _WORKTREE_ROOT_CACHE[key] = res
+    return res
+
+
+def _copy_main_worktree_ignored_romfs(mod_dir, pkg_romfs):
+    """When building from a linked git worktree, copy any gitignored files under `romfs/` from the
+    main checkout (e.g. large local audio/media assets excluded from git) into `pkg_romfs` without
+    overwriting files already staged from the worktree."""
+    wt_root, main_root = _find_git_main_worktree(mod_dir)
+    if not main_root:
+        return 0
+    rel_mod = os.path.relpath(os.path.abspath(mod_dir), wt_root)
+    if rel_mod.startswith(".."):
+        return 0
+    rel_romfs_posix = os.path.join(rel_mod, "romfs").replace("\\", "/")
+    main_romfs = os.path.join(main_root, rel_mod, "romfs")
+    if not os.path.isdir(main_romfs):
+        return 0
+    try:
+        out = subprocess.check_output(
+            ["git", "-C", main_root, "ls-files", "-z", "--others", "--ignored", "--exclude-standard",
+             "--", rel_romfs_posix],
+            stderr=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    prefix = rel_romfs_posix.rstrip("/") + "/"
+    copied = 0
+    for raw in out.split(b"\x00"):
+        if not raw:
+            continue
+        rel_git = raw.decode("utf-8", errors="surrogateescape")
+        if not rel_git.startswith(prefix):
+            continue
+        inner = rel_git[len(prefix):]
+        src = os.path.join(main_root, *rel_git.split("/"))
+        dst = os.path.join(pkg_romfs, *inner.split("/"))
+        if os.path.isfile(src) and not os.path.exists(dst):
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+            copied += 1
+    return copied
+
+
 def build_mods():
     built = []
     for m in discover_mods():
@@ -660,9 +731,11 @@ def build_mods():
             build_plugin(m, pkg)
         # Plain romfs files shipped by the mod (new models, ...): mods/<id>/romfs/** -> <pkg>/romfs/**
         own_romfs = os.path.join(m["_mod_dir"], "romfs")
+        pkg_romfs = os.path.join(pkg, "romfs")
         if os.path.isdir(own_romfs):
-            shutil.copytree(own_romfs, os.path.join(pkg, "romfs"), dirs_exist_ok=True)
-        placeholders = _emit_virtual_placeholders(m, os.path.join(pkg, "romfs"))
+            shutil.copytree(own_romfs, pkg_romfs, dirs_exist_ok=True)
+        wt_ignored = _copy_main_worktree_ignored_romfs(m["_mod_dir"], pkg_romfs)
+        placeholders = _emit_virtual_placeholders(m, pkg_romfs)
         res_src = os.path.join(m["_mod_dir"], "resources")
         if os.path.isdir(res_src) and os.path.isdir(classes_dir):  # resources/*.swizzled (icons, faces, ...)
             for fn in os.listdir(res_src):
@@ -671,7 +744,12 @@ def build_mods():
                     shutil.copy2(os.path.join(res_src, fn), os.path.join(classes_dir, "resources", fn))
         files = sorted(os.path.relpath(p, pkg) for p in glob.glob(os.path.join(pkg, "**", "*"), recursive=True)
                        if os.path.isfile(p))
-        extra = f", {placeholders} virtual placeholder(s)" if placeholders else ""
+        extras = []
+        if wt_ignored:
+            extras.append(f"{wt_ignored} gitignored from main worktree")
+        if placeholders:
+            extras.append(f"{placeholders} virtual placeholder(s)")
+        extra = f", {', '.join(extras)}" if extras else ""
         print(f"[+] {pkg_name}: {len(files)} file(s){extra}, romfs only (requires {FOUNDATION_PKG})")
         built.append(pkg_name)
     return built
