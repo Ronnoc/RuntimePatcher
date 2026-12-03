@@ -487,7 +487,21 @@ bool parse_bntx_raw(const uint8_t* bntx, size_t bntx_len, ParsedBntx& out, std::
         cur_str_pos = ((cur_str_pos - 1) | 1) + 1;
     }
 
-    out.header_name_idx = out.find_str_idx_by_pos(static_cast<int64_t>(file_name_addr) - 2);
+    auto resolve_str_idx = [&](int64_t pos) -> int {
+        int idx = out.find_str_idx_by_pos(pos);
+        if (idx >= 0) return idx;
+        // Fallback for string tables with internal alignment padding between entries:
+        // read the length-prefixed NUL-terminated string directly from its referenced offset.
+        if (pos < 0 || static_cast<size_t>(pos + 3) > bntx_len) return -1;
+        uint16_t slen = u16_le(bntx + static_cast<size_t>(pos));
+        if (static_cast<size_t>(pos + 2 + slen + 1) > bntx_len) return -1;
+        if (bntx[static_cast<size_t>(pos + 2 + slen)] != 0) return -1;
+        std::string s(reinterpret_cast<const char*>(bntx + static_cast<size_t>(pos + 2)), slen);
+        out.str_entries.push_back({pos, std::move(s)});
+        return static_cast<int>(out.str_entries.size() - 1);
+    };
+
+    out.header_name_idx = resolve_str_idx(static_cast<int64_t>(file_name_addr) - 2);
 
     out.textures.resize(tex_count);
     for (uint32_t i = 0; i < tex_count; i++) {
@@ -501,7 +515,7 @@ bool parse_bntx_raw(const uint8_t* bntx, size_t bntx_len, ParsedBntx& out, std::
             return false;
         }
         out.textures[i].load(bntx, static_cast<size_t>(tpos + 16));
-        out.textures[i].name_idx = out.find_str_idx_by_pos(out.textures[i].name_addr);
+        out.textures[i].name_idx = resolve_str_idx(out.textures[i].name_addr);
         if (out.textures[i].name_idx >= 0) {
             out.textures[i].name = out.str_entries[static_cast<size_t>(out.textures[i].name_idx)].str;
         }

@@ -298,20 +298,46 @@ public:
         }
     }
 
+    // Body-relative offsets of all relocated pointer slots recorded in the file header.
+    std::unordered_set<uint64_t> reloc_slots() const {
+        std::unordered_set<uint64_t> out;
+        if (!b_.has(0, kBody)) return out;
+        const int64_t list_off = kBody + b_.s32(4);
+        const int count = b_.s32(8);
+        if (count <= 0 || list_off < kBody) return out;
+        out.reserve(static_cast<size_t>(count));
+        for (int i = 0; i < count && b_.has(list_off + static_cast<int64_t>(i) * 8, 8); ++i) {
+            out.insert(b_.u64(list_off + static_cast<int64_t>(i) * 8));
+        }
+        return out;
+    }
+
     // Sheets reachable through sheet roots in the key index, in file order.
     std::vector<GameTable> sheets_from_roots() const {
         std::vector<GameTable> out;
+        const std::unordered_set<uint64_t> relocs = reloc_slots();
         each_index_entry([&](int64_t root) {
-            if (root < 32 || !b_.has(root, 48) || b_.u64(root) != 0) return false;
+            if (root < kBody || !b_.has(root, 48) || b_.u64(root) != 0) return false;
+            // A genuine sheet root stores relocated pointers at +32 (info) and +40 (rows).
+            // Checking relocation membership prevents data rows whose scalar fields happen to
+            // look like valid offsets from being mistaken for sheet roots.
+            if (!relocs.empty() &&
+                (!relocs.count(static_cast<uint64_t>(root + 32 - kBody)) ||
+                 !relocs.count(static_cast<uint64_t>(root + 40 - kBody)))) {
+                return false;
+            }
             const uint64_t info_ptr = b_.u64(root + 32), rows_ptr = b_.u64(root + 40);
             if (info_ptr == 0 || info_ptr + 64 > static_cast<uint64_t>(b_.size())) return false;
             const int64_t info = kBody + static_cast<int32_t>(info_ptr);
+            if (info < kBody || !b_.has(info, 32)) return false;
+            if (!relocs.empty() && !relocs.count(static_cast<uint64_t>(info + 24 - kBody))) return false;
             const int fields = b_.s32(info + 20), record_size = b_.s32(info + 16);
             const uint64_t fields_ptr = b_.u64(info + 24);
             if (fields < 0 || fields > 4096 || record_size <= 0 || fields_ptr >= static_cast<uint64_t>(b_.size()) ||
                 static_cast<int64_t>(fields_ptr) + static_cast<int64_t>(fields) * kDescriptorSize != static_cast<int64_t>(rows_ptr)) {
                 return false;
             }
+            if (fields > 0 && !looks_like_descriptor(kBody + static_cast<int32_t>(fields_ptr))) return false;
             const uint64_t version = b_.u64(info);
             SheetShape shape{fields, (version >> 32) == 2, b_.u16(root + 18), record_size};
             GameTable t = sheet(kBody + static_cast<int32_t>(fields_ptr), &shape);
@@ -326,11 +352,17 @@ public:
 
     // Name and version for a sheet found by scanning: the root whose rows pointer matches the sheet.
     void name_from_root(GameTable& t) const {
+        const std::unordered_set<uint64_t> relocs = reloc_slots();
         const uint64_t rows_ptr = static_cast<uint64_t>(t.offset + static_cast<int>(t.fields.size()) * kDescriptorSize - kBody);
         each_index_entry([&](int64_t root) {
-            if (root < 32 || !b_.has(root, 48) || b_.u64(root + 40) != rows_ptr || b_.u64(root) != 0) return false;
+            if (root < kBody || !b_.has(root, 48) || b_.u64(root + 40) != rows_ptr || b_.u64(root) != 0) return false;
+            if (!relocs.empty() &&
+                (!relocs.count(static_cast<uint64_t>(root + 32 - kBody)) ||
+                 !relocs.count(static_cast<uint64_t>(root + 40 - kBody)))) {
+                return false;
+            }
             const int64_t info = kBody + static_cast<int32_t>(b_.u64(root + 32));
-            if (info < 32 || !b_.has(info, 32)) return false;
+            if (info < kBody || !b_.has(info, 32)) return false;
             t.version = b_.u64(info);
             b_.text(b_.u64(info + 8), t.name);
             return true;

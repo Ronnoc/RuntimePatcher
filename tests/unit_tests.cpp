@@ -1021,10 +1021,92 @@ static void test_skill_row_range_notes() {
     }
 }
 
+static void test_table_ignores_bogus_sheet_root_in_data_row() {
+    // Regression: a keyed data row whose non-relocated scalar fields at +32/+40 happen to point
+    // at bytes mimicking a sheet info block ([+16]=record_size>0, [+20]=fields=0, [+24]=fields_ptr==rows_ptr)
+    // must NOT be mistaken for a sheet root by GameTable::load_sheets().
+    GameTable t;
+    t.name = "AssetLike";
+    t.version = 0x0000000120251201ull;
+    t.row_size = 64;
+
+    TableField f0; f0.name = "A"; f0.type_name = "s64"; f0.size = 8; f0.offset = 32;
+    TableField f1; f1.name = "B"; f1.type_name = "s64"; f1.size = 8; f1.offset = 40;
+    TableField f2; f2.name = "C"; f2.type_name = "s32"; f2.size = 4; f2.offset = 48;
+    TableField f3; f3.name = "D"; f3.type_name = "s32"; f3.size = 4; f3.offset = 52;
+    TableField f4; f4.name = "E"; f4.type_name = "s64"; f4.size = 8; f4.offset = 56;
+    t.fields = {f0, f1, f2, f3, f4};
+
+    // Row 0 sits at body offset = 5 descriptors * 32 = 160; its payload at +32 sits at body offset 192.
+    // Its payload lays out: [+0..15]=0, [+16]=64 (record_size), [+20]=0 (fields), [+24]=0 (fields_ptr).
+    TableRow bait;
+    bait.key = "ROW_INFO_BAIT";
+    bait.header_index = 0;
+    bait.line = 1;
+    bait.values = {TableValue::make_int(0), TableValue::make_int(0), TableValue::make_int(64),
+                   TableValue::make_int(0), TableValue::make_int(0)};
+
+    // Row 1 is indexed, has u64(+0)==0, non-relocated scalar +32 == 192 (points to bait+32), +40 == 0 (rows_ptr).
+    TableRow trap;
+    trap.key = "ROW_BOGUS_ROOT";
+    trap.header_index = 1;
+    trap.line = 2;
+    trap.values = {TableValue::make_int(192), TableValue::make_int(0), TableValue::make_int(0),
+                   TableValue::make_int(0), TableValue::make_int(0)};
+
+    t.rows = {bait, trap};
+
+    std::vector<uint8_t> bytes = GameTable::write_sheets({t});
+    std::vector<GameTable> loaded;
+    std::string err;
+    CHECK(GameTable::read_sheets(bytes, loaded, true, &err));
+    CHECK(loaded.size() == 1);
+    if (loaded.size() == 1) {
+        CHECK(loaded[0].name == "AssetLike");
+        CHECK(loaded[0].rows.size() == 2);
+        CHECK(loaded[0].rows[1].key == "ROW_BOGUS_ROOT");
+    }
+}
+
+static void test_bntx_padded_string_table_fallback() {
+    // Regression: if a third-party patcher places a texture's name string past alignment padding
+    // outside the sequential str_count walk, parse_bntx_raw() must still resolve it by name_addr.
+    std::vector<uint8_t> payload(64, 0x5A);
+    std::vector<uint8_t> bntx = make_minimal_bntx({"tex_a", "tex_b"}, payload);
+
+    // Append a valid length-prefixed NUL-terminated string after padding at the end of the BNTX.
+    const std::string extra = "tex_padded";
+    bntx.resize((bntx.size() + 7) & ~size_t(7), 0);
+    const int64_t new_name_pos = static_cast<int64_t>(bntx.size());
+    const uint16_t slen = static_cast<uint16_t>(extra.size());
+    bntx.push_back(static_cast<uint8_t>(slen & 0xFF));
+    bntx.push_back(static_cast<uint8_t>(slen >> 8));
+    bntx.insert(bntx.end(), extra.begin(), extra.end());
+    bntx.push_back(0);
+
+    // Redirect texture[1]'s BRTI name_addr (+16+80) to new_name_pos.
+    int64_t info_ptrs_addr = 0;
+    std::memcpy(&info_ptrs_addr, bntx.data() + 40, 8);
+    int64_t brti1_pos = 0;
+    std::memcpy(&brti1_pos, bntx.data() + info_ptrs_addr + 8, 8);
+    std::memcpy(bntx.data() + brti1_pos + 16 + 80, &new_name_pos, 8);
+
+    std::vector<std::string> names;
+    std::string err;
+    CHECK(list_bntx_textures(bntx, names, &err));
+    CHECK(names.size() == 2 && names[0] == "tex_a" && names[1] == "tex_padded");
+
+    std::vector<uint8_t> renamed;
+    CHECK(rename_bntx_textures(bntx, {{"tex_padded", "tex_ok"}}, renamed, &err));
+    CHECK(list_bntx_textures(renamed, names, &err));
+    CHECK(names.size() == 2 && names[0] == "tex_a" && names[1] == "tex_ok");
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
     test_is_table_rejects_garbage();
+    test_table_ignores_bogus_sheet_root_in_data_row();
     test_zstd_roundtrip();
     test_msbt_new_label_keeps_tsy1_parallel();
     test_settings_store();
@@ -1034,6 +1116,7 @@ int main() {
     test_service_registry();
     test_patch_sheet_skips_placeholder();
     test_bntx_rename_and_vfs_aliases();
+    test_bntx_padded_string_table_fallback();
     test_voice_index_patches();
     test_zstd_deltas();
     test_skill_row_range_notes();
