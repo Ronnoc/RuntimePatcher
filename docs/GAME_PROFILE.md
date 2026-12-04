@@ -39,10 +39,13 @@ or `"0x..."` strings; keys starting with `_` and `note` fields are ignored.
 }
 ```
 
-- `mid_hooks` (at most 64): `name` is any identifier; `va` is the `main`-relative offset of one instruction,
+- `mid_hooks` (at most 128 in static IPS mode, bounded by `.text` tail cave; unlimited in Switch dynamic mode and PC):
+  `name` is any identifier; `va` is the `main`-relative offset of one instruction,
   `insn` its original encoding. The build checks `insn` against your `main` and rejects PC-relative instructions.
   At the site, the instruction is replaced by a jump into the runtime, which calls every callback registered for
   that name with the registers x0..x30 (callbacks may change them), then runs the original instruction.
+  - Optional `"pc_kind"` controls PC recompilation site emission: `"inline"` (default — runs unconditionally before the
+    instruction without splitting functions or colliding with external `midhook`/`entryhook` sites), `"mid"`, or `"entry"`.
   - Plugins subscribe with `api->register_mid_hook("my_hook", fn, user)`; several sites may share a name. A name
     that is not in the profile simply returns 0, so plugins can degrade gracefully.
   - `system_menu` is used by the runtime itself for the System menu service (`register_system_menu_provider`,

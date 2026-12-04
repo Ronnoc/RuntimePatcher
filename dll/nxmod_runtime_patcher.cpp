@@ -5,6 +5,7 @@
 //   * nxmod_early: scans every installed mod's romfs/ for RuntimePatcher packages and registers VFS overlay edits.
 //   * fefw_nxmod_host_attach: provides the single process-wide FefwApi host (shared MenuHost + SettingsStore, mid-hook
 //     dispatcher, frame tick, and guest-call context) so code-plugin DLLs do not duplicate the host or use IPC.
+#include <algorithm>
 #include <chrono>
 #include <cstdarg>
 #include <cstddef>
@@ -29,6 +30,7 @@
 #else
 #include <dirent.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #define NXMOD_EXPORT extern "C" __attribute__((visibility("default")))
 #endif
 
@@ -290,27 +292,105 @@ const char* api_get_language() { return ""; }  // not tracked here: plugins fall
 
 void api_inject_buttons(uint64_t, uint32_t) {}  // not supported on this host
 
-// ---- mid hooks ------------------------------------------------------------------------------------------------------
+// ---- mid / inline / entry hooks -------------------------------------------------------------------------------------
 struct StoredSite {
     std::string name;
     uint64_t va;
-    int entry;
+    int entry;  // FEFW_SITE_KIND_MID (0), FEFW_SITE_KIND_ENTRY (1), FEFW_SITE_KIND_INLINE (2)
 };
 std::vector<StoredSite> g_sites;
 
-void merge_sites(const FefwHostSite* sites, int count) {
-    if (!sites || count <= 0) return;
-    for (int i = 0; i < count; ++i) {
-        if (!sites[i].name || !sites[i].name[0]) continue;
-        bool exists = false;
-        for (const auto& s : g_sites) {
-            if (s.va == sites[i].va && s.entry == sites[i].entry && s.name == sites[i].name) {
-                exists = true;
-                break;
-            }
-        }
-        if (!exists) g_sites.push_back({sites[i].name, sites[i].va, sites[i].entry});
+bool g_lifted_sites_attempted = false;
+bool g_lifted_sites_loaded = false;
+std::vector<uint64_t> g_lifted_inline;
+std::vector<uint64_t> g_lifted_mid;
+std::vector<uint64_t> g_lifted_entry;
+
+std::string pc_get_exe_dir() {
+#ifdef _WIN32
+    std::vector<wchar_t> buf(4096, L'\0');
+    DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
+    if (len == 0 || len >= buf.size()) return {};
+    std::string full = narrow(buf.data());
+    size_t slash = full.find_last_of("\\/");
+    return slash != std::string::npos ? full.substr(0, slash) : std::string{};
+#else
+    char buf[4096];
+    ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
+    if (len <= 0) return {};
+    buf[len] = '\0';
+    std::string full(buf);
+    size_t slash = full.find_last_of('/');
+    return slash != std::string::npos ? full.substr(0, slash) : std::string{};
+#endif
+}
+
+void load_lifted_sites(const NxModApi* nx_api) {
+    if (g_lifted_sites_attempted) return;
+    g_lifted_sites_attempted = true;
+    const char* gid = (nx_api && nx_api->game_id && nx_api->game_id[0]) ? nx_api->game_id : nullptr;
+    std::string exe_dir = pc_get_exe_dir();
+    if (!gid || exe_dir.empty()) return;
+
+    std::string path = exe_dir + "/" + std::string(gid) + ".sites";
+    FILE* f = pc_open_file(path, "rb");
+    if (!f) {
+        logf(1, "lifted site table not found at %s (inline site verification disabled)", path.c_str());
+        return;
     }
+
+    char line[512];
+    while (std::fgets(line, sizeof(line), f)) {
+        char* hash = std::strchr(line, '#');
+        if (hash) *hash = '\0';
+        char* p = line;
+        while (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n') ++p;
+        if (!*p) continue;
+
+        char* tok1 = p;
+        while (*p && *p != ' ' && *p != '\t' && *p != '\r' && *p != '\n') ++p;
+        if (!*p) continue;
+        *p++ = '\0';
+        while (*p == ' ' || *p == '\t') ++p;
+        if (!*p) continue;
+
+        char* endp = nullptr;
+        unsigned long long va = std::strtoull(p, &endp, 16);
+        if (endp == p) continue;
+
+        if (std::strcmp(tok1, "inline") == 0) {
+            g_lifted_inline.push_back(static_cast<uint64_t>(va));
+        } else if (std::strcmp(tok1, "midhook") == 0) {
+            g_lifted_mid.push_back(static_cast<uint64_t>(va));
+        } else if (std::strcmp(tok1, "entryhook") == 0) {
+            g_lifted_entry.push_back(static_cast<uint64_t>(va));
+        }
+    }
+    std::fclose(f);
+
+    auto finalize = [](std::vector<uint64_t>& v) {
+        std::sort(v.begin(), v.end());
+        v.erase(std::unique(v.begin(), v.end()), v.end());
+    };
+    finalize(g_lifted_inline);
+    finalize(g_lifted_mid);
+    finalize(g_lifted_entry);
+    g_lifted_sites_loaded = true;
+    logf(2, "loaded lifted sites from %s (inline=%zu, midhook=%zu, entryhook=%zu)", path.c_str(),
+         g_lifted_inline.size(), g_lifted_mid.size(), g_lifted_entry.size());
+}
+
+bool is_site_lifted(uint64_t addr, int kind) {
+    if (kind == FEFW_SITE_KIND_INLINE) {
+        if (!g_lifted_sites_loaded) return false;
+        return std::binary_search(g_lifted_inline.begin(), g_lifted_inline.end(), addr);
+    }
+    if (g_lifted_sites_loaded) {
+        const auto& vec = (kind == FEFW_SITE_KIND_ENTRY) ? g_lifted_entry : g_lifted_mid;
+        if (std::binary_search(vec.begin(), vec.end(), addr)) return true;
+        return false;
+    }
+    return g_host_nx && g_host_nx->is_function && g_host_nx->is_function(addr) != 0;
 }
 
 struct MidSiteSlot {
@@ -321,14 +401,43 @@ struct MidSiteSlot {
 // Heap-allocated per-site slots: pointers remain stable across vector growth (no artificial site cap).
 std::vector<std::unique_ptr<MidSiteSlot>> g_mid_sites;
 
+bool has_live_mid_site(uint64_t va) {
+    for (const auto& up : g_mid_sites) {
+        if (up->va == va) return true;
+    }
+    return false;
+}
+
+void merge_sites(const FefwHostSite* sites, int count) {
+    if (!sites || count <= 0) return;
+    for (int i = 0; i < count; ++i) {
+        if (!sites[i].name || !sites[i].name[0]) continue;
+        bool exists = false;
+        for (auto& s : g_sites) {
+            if (s.va == sites[i].va && s.name == sites[i].name) {
+                exists = true;
+                if (s.entry != sites[i].entry && g_main != 0 && !has_live_mid_site(s.va)) {
+                    uint64_t addr = g_main + s.va;
+                    if (sites[i].entry == FEFW_SITE_KIND_INLINE && is_site_lifted(addr, FEFW_SITE_KIND_INLINE)) {
+                        s.entry = FEFW_SITE_KIND_INLINE;
+                    } else if (!is_site_lifted(addr, s.entry) && is_site_lifted(addr, sites[i].entry)) {
+                        s.entry = sites[i].entry;
+                    }
+                }
+                break;
+            }
+        }
+        if (!exists) g_sites.push_back({sites[i].name, sites[i].va, sites[i].entry});
+    }
+}
+
 // A game call a hook makes can reach the same hook again.
 // Skip a hook site that is already running on this thread to prevent infinite recursion.
 thread_local std::vector<const MidSiteSlot*> t_active_mid_sites;
 
-int mid_trampoline(NxCtx* c, uint64_t, void* user) {
-    auto* slot = static_cast<MidSiteSlot*>(user);
+void dispatch_site_slot(NxCtx* c, MidSiteSlot* slot) {
     for (const MidSiteSlot* active : t_active_mid_sites) {
-        if (active == slot) return 0;
+        if (active == slot) return;
     }
     t_active_mid_sites.push_back(slot);
     {
@@ -336,19 +445,27 @@ int mid_trampoline(NxCtx* c, uint64_t, void* user) {
         slot->list.dispatch(NxModRegs(c));
     }
     t_active_mid_sites.pop_back();
+}
+
+void inline_trampoline(NxCtx* c, uint64_t, void* user) {
+    dispatch_site_slot(c, static_cast<MidSiteSlot*>(user));
+}
+
+int mid_trampoline(NxCtx* c, uint64_t, void* user) {
+    dispatch_site_slot(c, static_cast<MidSiteSlot*>(user));
     return 0;  // the instruction at the site runs as usual
 }
 
 MidSiteSlot* find_or_create_mid_site(const StoredSite& s, const char* name) {
     for (const auto& up : g_mid_sites) {
-        if (up->va == s.va && up->entry == s.entry) {
+        if (up->va == s.va) {
             return up.get();
         }
     }
     uint64_t addr = g_main + s.va;
-    if (!g_host_nx->is_function(addr)) {
-        logf(1, "hook site %s (0x%llx) was not lifted: run Set up with this mod installed", name,
-             static_cast<unsigned long long>(addr));
+    if (!is_site_lifted(addr, s.entry)) {
+        logf(1, "hook site %s (0x%llx, kind=%d) was not lifted: run Set up with this mod installed", name,
+             static_cast<unsigned long long>(addr), s.entry);
         return nullptr;
     }
     auto up = std::make_unique<MidSiteSlot>();
@@ -356,8 +473,14 @@ MidSiteSlot* find_or_create_mid_site(const StoredSite& s, const char* name) {
     up->entry = s.entry;
     up->list.clear();
     MidSiteSlot* slot = up.get();
-    uint32_t id = s.entry ? g_host_nx->hook_entry(addr, &mid_trampoline, slot)
-                          : g_host_nx->hook_mid(addr, &mid_trampoline, slot);
+    uint32_t id = 0;
+    if (s.entry == FEFW_SITE_KIND_INLINE) {
+        id = g_host_nx->hook_inline ? g_host_nx->hook_inline(addr, &inline_trampoline, slot) : 0;
+    } else if (s.entry == FEFW_SITE_KIND_ENTRY) {
+        id = g_host_nx->hook_entry(addr, &mid_trampoline, slot);
+    } else {
+        id = g_host_nx->hook_mid(addr, &mid_trampoline, slot);
+    }
     if (!id) return nullptr;
     g_mid_sites.push_back(std::move(up));
     return slot;
@@ -655,7 +778,7 @@ bool ensure_config_tab_hooks() {
         bool lifted = false;
         for (const auto& s : g_sites) {
             if (s.name != kSpecs[i].name) continue;
-            if (!g_host_nx->is_function(g_main + s.va)) {
+            if (!is_site_lifted(g_main + s.va, s.entry)) {
                 lifted = false;
                 break;
             }
@@ -820,6 +943,10 @@ NXMOD_EXPORT const FefwApi* fefw_nxmod_host_attach(const NxModApi* nx_api, const
         return nullptr;
     }
     set_settings_path_from_mod_dir(mod_dir);
+    if (!g_main) g_main = nx_api->main_base;
+    if (!g_api) g_api = nx_api;
+    if (!g_host_nx) g_host_nx = nx_api;
+    load_lifted_sites(nx_api);
     merge_sites(sites, site_count);
 
     if (!g_host_initialized) {

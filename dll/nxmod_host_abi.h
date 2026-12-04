@@ -19,10 +19,14 @@ extern "C" {
 
 #define FEFW_NXMOD_HOST_ABI_VERSION 1u
 
+#define FEFW_SITE_KIND_MID    0
+#define FEFW_SITE_KIND_ENTRY  1
+#define FEFW_SITE_KIND_INLINE 2
+
 typedef struct FefwHostSite {
     const char* name;
     uint64_t va;
-    int entry;  // 1 = hook_entry, 0 = hook_mid
+    int entry;  // FEFW_SITE_KIND_MID (0), FEFW_SITE_KIND_ENTRY (1), or FEFW_SITE_KIND_INLINE (2)
 } FefwHostSite;
 
 typedef struct FefwHostGameConfig {
