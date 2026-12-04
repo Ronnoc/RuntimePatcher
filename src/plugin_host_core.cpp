@@ -192,7 +192,44 @@ bool MenuHost::init(const FefwMenuConfig& cfg, const MenuPlatform& plat) {
     return true;
 }
 
-void MenuHost::disable() { ready_ = false; }
+bool MenuHost::init_config_tab(const FefwConfigTabConfig& cfg, uint64_t slot_set_pane) {
+    if (!ready_ || !slot_set_pane || !cfg.config_menu_vtable || !cfg.config_set_tab_count) {
+        config_tab_ready_ = false;
+        return false;
+    }
+    if (cfg.vanilla_tab_count == 0 || cfg.vanilla_tab_count >= 16) {
+        config_tab_ready_ = false;
+        return false;
+    }
+    const size_t max_slot = (cfg_.ui_item_vtable_bytes / 8) - 2;
+    if ((cfg.vt_set_pane % 8) != 0 || (cfg.vt_set_pane / 8) >= max_slot) {
+        config_tab_ready_ = false;
+        return false;
+    }
+    if (cfg.config_item_cat_off > sizeof(PluginMenuItem::native) - 8 ||
+        cfg.config_item_pane_off > sizeof(PluginMenuItem::native) - 8) {
+        config_tab_ready_ = false;
+        return false;
+    }
+    if (cfg.config_menu_reg > 30 || cfg.config_title_idx_reg > 30 || cfg.config_title_mid_reg > 30 ||
+        cfg.config_title_out_reg > 30) {
+        config_tab_ready_ = false;
+        return false;
+    }
+    config_cfg_ = cfg;
+    config_slot_set_pane_ = slot_set_pane;
+    config_tab_category_ = static_cast<uint8_t>(cfg.vanilla_tab_count);
+    orig_set_pane_ = 0;
+    active_config_menu_ = nullptr;
+    pending_config_tab_title_ = nullptr;
+    config_tab_ready_ = true;
+    return true;
+}
+
+void MenuHost::disable() {
+    ready_ = false;
+    config_tab_ready_ = false;
+}
 
 const char* MenuHost::subgroup_menu_text(void* user, void* item) {
     auto* sg = static_cast<MenuSubgroup*>(user);
@@ -443,6 +480,21 @@ int MenuHost::register_menu_subgroup_provider(const char* group_name, const char
     return ok;
 }
 
+int MenuHost::register_config_tab_provider(int order, FefwMenuProviderFn fn, void* user) {
+    if (!fn || !config_tab_ready_) return 0;
+    lock();
+    int n = config_tab_provider_count_;
+    int ok = n < kMaxCallbacks;
+    if (ok) {
+        config_tab_providers_[n] = {fn, user, order};
+        atomic_store_rel(&config_tab_provider_count_, n + 1);
+    }
+    unlock();
+    return ok;
+}
+
+bool MenuHost::has_config_tab_providers() const { return atomic_load_acq(&config_tab_provider_count_) > 0; }
+
 int MenuHost::register_menu_closed_callback(FefwMenuClosedFn fn, void* user) {
     if (!fn) return 0;
     lock();
@@ -475,7 +527,13 @@ void* MenuHost::add_entry(void* menu, const FefwMenuEntry* entry) {
     orig_dtor_[1] = vt[1];
     vt[0] = plat_.slot_dtor[0];
     vt[1] = plat_.slot_dtor[1];
+    if (config_tab_ready_ && menu == active_config_menu_) {
+        orig_set_pane_ = vt[config_cfg_.vt_set_pane / 8];
+        vt[config_cfg_.vt_set_pane / 8] = config_slot_set_pane_;
+        *reinterpret_cast<const uint8_t**>(item->native + config_cfg_.config_item_cat_off) = &config_tab_category_;
+    }
     atomic_add_fetch(&live_rows_, 1);
+    atomic_store_rel(&menu_closed_pending_, 0);
     *reinterpret_cast<uint64_t**>(item->native) = vt;
     *reinterpret_cast<uint32_t*>(item->native + 0x50) = 0x00010101;  // visible / enabled flags
     item->owner = item;
@@ -521,8 +579,88 @@ void MenuHost::on_system_menu(void* menu) {
     for (int i = 0; i < gn; ++i) add_entry(menu, &menu_groups_[i].entry);
 }
 
+void MenuHost::on_config_menu_items(void* menu) {
+    if (!ready_ || !config_tab_ready_ || !menu || !has_config_tab_providers()) return;
+    const uintptr_t expected_vt = plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_menu_vtable);
+    if (*reinterpret_cast<const uintptr_t*>(menu) != expected_vt) return;
+
+    auto* base = static_cast<uint8_t*>(menu);
+    const int32_t vanilla = static_cast<int32_t>(config_cfg_.vanilla_tab_count);
+    const int32_t max_tab = *reinterpret_cast<const int32_t*>(base + config_cfg_.config_tab_max_off);
+    if (max_tab < vanilla) {
+        int32_t cur_tab = *reinterpret_cast<const int32_t*>(base + config_cfg_.config_cur_tab_off);
+        if (cur_tab < 0 || cur_tab >= vanilla) cur_tab = 0;
+        const uint64_t args[3] = {
+            reinterpret_cast<uint64_t>(menu),
+            static_cast<uint64_t>(vanilla + 1),
+            static_cast<uint64_t>(cur_tab),
+        };
+        plat_.call_game(plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_set_tab_count), args, 3);
+    }
+
+    struct ActiveScope {
+        void** slot;
+        void* prev;
+        ActiveScope(void** s, void* cur) : slot(s), prev(*s) { *s = cur; }
+        ~ActiveScope() { *slot = prev; }
+    } scope(&active_config_menu_, menu);
+
+    int n = atomic_load_acq(&config_tab_provider_count_);
+    if (n > kMaxCallbacks) n = kMaxCallbacks;
+    ConfigTabProvider sorted[kMaxCallbacks];
+    for (int i = 0; i < n; ++i) sorted[i] = config_tab_providers_[i];
+    insertion_sort_by_order(sorted, n);
+    for (int i = 0; i < n; ++i) sorted[i].fn(sorted[i].user, menu);
+}
+
+void MenuHost::on_config_tab_title_pre(uint64_t* regs) {
+    pending_config_tab_title_ = nullptr;
+    if (!ready_ || !config_tab_ready_ || !regs || !has_config_tab_providers()) return;
+    const uint32_t tab_idx = static_cast<uint32_t>(regs[config_cfg_.config_title_idx_reg]);
+    if (tab_idx == config_cfg_.vanilla_tab_count) {
+        static const char kEmpty[] = "";
+        regs[config_cfg_.config_title_mid_reg] = reinterpret_cast<uint64_t>(kEmpty);
+        pending_config_tab_title_ = "Mods";
+    }
+}
+
+void MenuHost::on_config_tab_title_post(uint64_t* regs) {
+    const char* title = pending_config_tab_title_;
+    pending_config_tab_title_ = nullptr;
+    if (!title || !ready_ || !config_tab_ready_ || !regs) return;
+    regs[config_cfg_.config_title_out_reg] = reinterpret_cast<uint64_t>(title);
+}
+
+void MenuHost::on_config_item_set_pane(void* pane) {
+    if (!ready_ || !config_tab_ready_ || !pane || !has_config_tab_providers()) return;
+    if (!config_cfg_.config_set_child_visible || !config_cfg_.config_hide_pane_va) return;
+    const uint64_t args[3] = {
+        reinterpret_cast<uint64_t>(pane),
+        static_cast<uint64_t>(plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_hide_pane_va)),
+        1,
+    };
+    plat_.call_game(plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_set_child_visible), args, 3);
+}
+
+void MenuHost::on_config_select_help(void* menu) {
+    if (!ready_ || !config_tab_ready_ || !menu || !has_config_tab_providers()) return;
+    if (!config_cfg_.config_set_help_mid || !config_cfg_.config_help_pane_va) return;
+    const uintptr_t expected_vt = plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_menu_vtable);
+    if (*reinterpret_cast<const uintptr_t*>(menu) != expected_vt) return;
+    auto* base = static_cast<uint8_t*>(menu);
+    const uint32_t cur_tab = *reinterpret_cast<const uint32_t*>(base + config_cfg_.config_cur_tab_off);
+    if (cur_tab != config_cfg_.vanilla_tab_count) return;
+    static const char kEmpty[] = "";
+    const uint64_t args[3] = {
+        reinterpret_cast<uint64_t>(base + config_cfg_.config_layout_off),
+        static_cast<uint64_t>(plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_help_pane_va)),
+        reinterpret_cast<uint64_t>(kEmpty),
+    };
+    plat_.call_game(plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_set_help_mid), args, 3);
+}
+
 void MenuHost::flush_menu_closed() {
-    if (atomic_exchange_acq_rel(&menu_closed_pending_, 0)) {
+    if (atomic_load_acq(&live_rows_) == 0 && atomic_exchange_acq_rel(&menu_closed_pending_, 0)) {
         int m = atomic_load_acq(&menu_closed_count_);
         if (m > kMaxCallbacks) m = kMaxCallbacks;
         for (int i = 0; i < m; ++i) menu_closed_[i].fn(menu_closed_[i].user);
@@ -555,6 +693,23 @@ void MenuHost::handle_dtor(PluginMenuItem* item, int which) {
         const uint64_t arg = reinterpret_cast<uint64_t>(item);
         plat_.call_game(static_cast<uintptr_t>(orig_dtor_[which]), &arg, 1);  // which = 1 frees `item`
     }
+}
+
+void MenuHost::handle_config_set_pane(PluginMenuItem* item) {
+    if (!item || !ready_ || !config_tab_ready_ || !plat_.call_game) return;
+    if (orig_set_pane_) {
+        const uint64_t arg = reinterpret_cast<uint64_t>(item);
+        plat_.call_game(static_cast<uintptr_t>(orig_set_pane_), &arg, 1);
+    }
+    if (!config_cfg_.config_set_child_visible || !config_cfg_.config_hide_pane_va) return;
+    void* pane = *reinterpret_cast<void**>(item->native + config_cfg_.config_item_pane_off);
+    if (!pane) return;
+    const uint64_t args[3] = {
+        reinterpret_cast<uint64_t>(pane),
+        static_cast<uint64_t>(plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_hide_pane_va)),
+        0,
+    };
+    plat_.call_game(plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_set_child_visible), args, 3);
 }
 
 int MenuHost::live_rows() const { return atomic_load_acq(&live_rows_); }

@@ -141,6 +141,8 @@ uint64_t g_system_menu_reg = 0;
 bool g_host_initialized = false;
 bool g_on_frame_registered = false;
 bool g_system_menu_hooked = false;
+int g_config_tab_hook_state = 0;  // 0 = unattempted, 1 = ok, -1 = failed
+uint64_t g_slot_config_pane = 0;
 FefwApi g_fefw_api{};
 fefw_foundation::MenuHost g_menu_host;
 fefw_foundation::ServiceRegistry g_services;
@@ -579,8 +581,30 @@ void slot_dtor(NxCtx* c, void* which) {
     g_menu_host.handle_dtor(item, k);
 }
 
+void slot_config_set_pane(NxCtx* c, void*) {
+    CtxScope scope(c);
+    auto* item = reinterpret_cast<fefw_foundation::PluginMenuItem*>(NxModRegs(c)[0]);
+    g_menu_host.handle_config_set_pane(item);
+}
+
 void on_system_menu(void*, uint64_t* regs) {
     g_menu_host.on_system_menu(reinterpret_cast<void*>(regs[g_system_menu_reg]));
+}
+
+void on_config_menu_items(void*, uint64_t* regs) {
+    g_menu_host.on_config_menu_items(reinterpret_cast<void*>(regs[g_menu_host.config_tab_cfg().config_menu_reg]));
+}
+
+void on_config_tab_title_pre(void*, uint64_t* regs) { g_menu_host.on_config_tab_title_pre(regs); }
+
+void on_config_tab_title_post(void*, uint64_t* regs) { g_menu_host.on_config_tab_title_post(regs); }
+
+void on_config_item_set_pane(void*, uint64_t* regs) {
+    g_menu_host.on_config_item_set_pane(reinterpret_cast<void*>(regs[0]));
+}
+
+void on_config_select_help(void*, uint64_t* regs) {
+    g_menu_host.on_config_select_help(reinterpret_cast<void*>(regs[0]));
 }
 
 bool ensure_system_menu_hook() {
@@ -593,6 +617,60 @@ bool ensure_system_menu_hook() {
     }
     g_system_menu_hooked = true;
     return true;
+}
+
+bool ensure_config_tab_hooks() {
+    if (g_config_tab_hook_state != 0) return g_config_tab_hook_state > 0;
+    if (!g_host_nx || !g_menu_host.is_config_tab_ready()) {
+        g_config_tab_hook_state = -1;
+        return false;
+    }
+
+    struct HookSpec {
+        const char* name;
+        FefwMidHookFn fn;
+    };
+    static const HookSpec kSpecs[5] = {
+        {"config_menu_items", &on_config_menu_items},
+        {"config_tab_title_pre", &on_config_tab_title_pre},
+        {"config_tab_title_post", &on_config_tab_title_post},
+        {"config_item_set_pane", &on_config_item_set_pane},
+        {"config_select_help", &on_config_select_help},
+    };
+
+    // Phase 1: zero-side-effect pre-flight check (all 5 sites must be present and lifted).
+    for (int i = 0; i < 5; ++i) {
+        bool lifted = false;
+        for (const auto& s : g_sites) {
+            if (s.name != kSpecs[i].name) continue;
+            if (!g_host_nx->is_function(g_main + s.va)) {
+                lifted = false;
+                break;
+            }
+            lifted = true;
+        }
+        if (!lifted) {
+            logf(1, "no Options Mods tab: hook site '%s' was not lifted", kSpecs[i].name);
+            g_config_tab_hook_state = -1;
+            return false;
+        }
+    }
+
+    // Phase 2: commit all 5 hook registrations.
+    for (int i = 0; i < 5; ++i) {
+        if (!api_register_mid_hook(kSpecs[i].name, kSpecs[i].fn, nullptr)) {
+            logf(1, "no Options Mods tab: failed to hook '%s'", kSpecs[i].name);
+            g_config_tab_hook_state = -1;
+            return false;
+        }
+    }
+    g_config_tab_hook_state = 1;
+    return true;
+}
+
+int api_register_config_tab_provider(int order, FefwMenuProviderFn fn, void* user) {
+    if (!fn || !ensure_config_tab_hooks()) return 0;
+    return g_menu_host.register_config_tab_provider(order, fn, user);
 }
 
 int api_register_system_menu_provider(FefwMenuProviderFn fn, void* user) {
@@ -726,7 +804,7 @@ NXMOD_EXPORT const FefwApi* fefw_nxmod_host_attach(const NxModApi* nx_api, const
                                                    int site_count) {
     if (!nx_api || nx_api->version < 2 || nx_api->size < offsetof(NxModApi, edit_file)) return nullptr;
     if (!game_cfg || game_cfg->abi_version != FEFW_NXMOD_HOST_ABI_VERSION ||
-        game_cfg->size < sizeof(FefwHostGameConfig)) {
+        game_cfg->size < offsetof(FefwHostGameConfig, config_tab)) {
         return nullptr;
     }
     set_settings_path_from_mod_dir(mod_dir);
@@ -795,8 +873,19 @@ NXMOD_EXPORT const FefwApi* fefw_nxmod_host_attach(const NxModApi* nx_api, const
         g_fefw_api.menu_is_open = &api_menu_is_open;
         g_fefw_api.register_mid_hook_ordered = &api_register_mid_hook_ordered;
         g_fefw_api.register_mid_hook_at = &api_register_mid_hook_at;
+        g_fefw_api.register_config_tab_provider = &api_register_config_tab_provider;
 
         g_host_initialized = true;
+    }
+
+    if (g_menu_host.is_ready() && !g_menu_host.is_config_tab_ready() &&
+        game_cfg->size >= sizeof(FefwHostGameConfig) && game_cfg->config_tab.config_menu_vtable != 0) {
+        if (!g_slot_config_pane) {
+            g_slot_config_pane = g_host_nx->make_function(&slot_config_set_pane, nullptr);
+        }
+        if (g_slot_config_pane && g_menu_host.init_config_tab(game_cfg->config_tab, g_slot_config_pane)) {
+            if (g_config_tab_hook_state < 0) g_config_tab_hook_state = 0;
+        }
     }
     return &g_fefw_api;
 }

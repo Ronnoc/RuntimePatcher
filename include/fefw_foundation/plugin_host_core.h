@@ -29,8 +29,33 @@ typedef struct FefwMenuConfig {
     size_t vt_left;
 } FefwMenuConfig;
 
+// Game-specific Options/Config tabbed-menu offsets/addresses supplied by the platform host (from game profile).
+typedef struct FefwConfigTabConfig {
+    uint64_t config_menu_vtable;        // +0x00: Options/Config menu vtable (main-relative)
+    uint64_t config_set_tab_count;      // +0x08: BasicMenu::SetTabCount (main-relative)
+    uint64_t config_set_child_visible;  // +0x10: SetChildVisible(pane, child_name, visible) (main-relative)
+    uint64_t config_set_help_mid;       // +0x18: SetHelpMid(layout, pane_path, text) (main-relative)
+    uint64_t config_menu_reg;           // +0x20: register holding menu* at config_menu_items
+    uint32_t config_tab_max_off;        // +0x28: int32_t max_tab_idx offset on menu
+    uint32_t config_cur_tab_off;        // +0x2C: int32_t cur_tab offset on menu
+    uint32_t config_layout_off;         // +0x30: menu layout object offset on menu
+    uint32_t config_item_cat_off;       // +0x34: const uint8_t* category pointer offset on menu item
+    uint32_t config_item_pane_off;      // +0x38: void* row pane pointer offset on menu item
+    uint32_t vt_set_pane;               // +0x3C: OnSetPane vtable offset on menu item
+    uint32_t vanilla_tab_count;         // +0x40: vanilla tab count (Mods tab index == vanilla_tab_count)
+    uint32_t config_title_idx_reg;      // +0x44: register holding tab_idx at config_tab_title_pre
+    uint32_t config_title_mid_reg;      // +0x48: register holding title MID ptr at config_tab_title_pre
+    uint32_t config_title_out_reg;      // +0x4C: register holding resolved char* at config_tab_title_post
+    uint64_t config_hide_pane_va;       // +0x50: main-relative rodata VA of right-side pane name to hide/restore
+    uint64_t config_help_pane_va;       // +0x58: main-relative rodata VA of bottom help text pane path
+} FefwConfigTabConfig;
+
 #ifdef __cplusplus
 }  // extern "C"
+
+static_assert(sizeof(FefwConfigTabConfig) == 0x60, "FefwConfigTabConfig must have zero implicit padding");
+static_assert(offsetof(FefwConfigTabConfig, config_hide_pane_va) == 0x50,
+              "FefwConfigTabConfig::config_hide_pane_va layout check");
 
 namespace fefw_foundation {
 
@@ -115,8 +140,11 @@ public:
     static constexpr int kKeyLen = 64;
 
     bool init(const FefwMenuConfig& cfg, const MenuPlatform& plat);
+    bool init_config_tab(const FefwConfigTabConfig& cfg, uint64_t slot_set_pane);
     void disable();
     bool is_ready() const { return ready_; }
+    bool is_config_tab_ready() const { return config_tab_ready_; }
+    const FefwConfigTabConfig& config_tab_cfg() const { return config_cfg_; }
 
     int register_system_menu_provider(FefwMenuProviderFn fn, void* user);
     int register_menu_group_provider(const char* group_name, FefwMenuProviderFn fn, void* user);
@@ -124,6 +152,8 @@ public:
     int register_menu_subgroup_provider(const char* group_name, const char* sub_id, int sub_order,
                                         const char* (*title_fn)(void* user, void* item), void* title_user,
                                         int item_order, const char* item_key, FefwMenuProviderFn fn, void* user);
+    int register_config_tab_provider(int order, FefwMenuProviderFn fn, void* user);
+    bool has_config_tab_providers() const;
     int register_menu_closed_callback(FefwMenuClosedFn fn, void* user);
 
     void* add_entry(void* menu, const FefwMenuEntry* entry);
@@ -134,6 +164,13 @@ public:
     // Invoked from the game's system_menu mid-hook with the menu container pointer.
     void on_system_menu(void* menu);
 
+    // Invoked from the game's Options/Config menu mid-hooks when the generic "Mods" tab is enabled.
+    void on_config_menu_items(void* menu);
+    void on_config_tab_title_pre(uint64_t* regs);
+    void on_config_tab_title_post(uint64_t* regs);
+    void on_config_item_set_pane(void* pane);
+    void on_config_select_help(void* menu);
+
     // Invoked once per frame tick; runs registered menu_closed callbacks once live_rows reaches 0.
     void flush_menu_closed();
 
@@ -142,6 +179,7 @@ public:
     static int handle_confirm(PluginMenuItem* item);
     static int handle_step(PluginMenuItem* item, int dir);
     void handle_dtor(PluginMenuItem* item, int which);
+    void handle_config_set_pane(PluginMenuItem* item);
 
     int live_rows() const;
     bool has_menu_closed_callbacks() const;
@@ -181,6 +219,11 @@ private:
         FefwMenuClosedFn fn;
         void* user;
     };
+    struct ConfigTabProvider {
+        FefwMenuProviderFn fn;
+        void* user;
+        int order;
+    };
 
     void lock() const;
     void unlock() const;
@@ -192,8 +235,10 @@ private:
     static int group_menu_confirm(void* user, void* item);
 
     FefwMenuConfig cfg_{};
+    FefwConfigTabConfig config_cfg_{};
     MenuPlatform plat_{};
     bool ready_ = false;
+    bool config_tab_ready_ = false;
 
     MenuProvider menu_providers_[kMaxCallbacks]{};
     volatile int menu_provider_count_ = 0;
@@ -207,9 +252,17 @@ private:
     MenuClosedCallback menu_closed_[kMaxCallbacks]{};
     volatile int menu_closed_count_ = 0;
 
+    ConfigTabProvider config_tab_providers_[kMaxCallbacks]{};
+    volatile int config_tab_provider_count_ = 0;
+
     volatile int live_rows_ = 0;
     volatile int menu_closed_pending_ = 0;
     uint64_t orig_dtor_[2] = {0, 0};
+    uint64_t config_slot_set_pane_ = 0;
+    uint64_t orig_set_pane_ = 0;
+    uint8_t config_tab_category_ = 0;
+    void* active_config_menu_ = nullptr;
+    const char* pending_config_tab_title_ = nullptr;
 };
 
 // ------------------------------------------------------------------------------------------------

@@ -539,6 +539,27 @@ bool init(uintptr_t main_base, size_t main_text_size) {
 
 bool is_ready() { return g_ready; }
 
+bool can_install_site(uintptr_t main_rel_va, uint32_t expected_insn) {
+    if (!g_ready) return false;
+    for (uint32_t i = 0; i < g_slot_count; ++i) {
+        DynSlot* chunk = g_slot_chunks[i >> kChunkShift];
+        if (!chunk) continue;
+        const DynSlot& s = chunk[i & kChunkMask];
+        if (s.va == main_rel_va) {
+            return expected_insn == 0 || s.orig_insn == expected_insn;
+        }
+    }
+    if (g_slot_count >= kMaxDynSlots) return false;
+    if ((main_rel_va & 3u) != 0 || main_rel_va < 8u || g_main_text_size < 4u ||
+        main_rel_va > g_main_text_size - 4u) {
+        return false;
+    }
+    uint32_t cur_insn = *reinterpret_cast<const uint32_t*>(g_main_base + main_rel_va);
+    if (expected_insn != 0 && cur_insn != expected_insn) return false;
+    if (is_unsafe_displaced_insn(cur_insn)) return false;
+    return true;
+}
+
 int install_site(uintptr_t main_rel_va, uint32_t expected_insn, fefw_foundation::OrderedMidHookList** out_list) {
     if (!g_ready || !out_list) return -1;
     *out_list = nullptr;

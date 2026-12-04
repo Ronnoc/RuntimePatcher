@@ -102,6 +102,9 @@ int item_right(fefw_foundation::PluginMenuItem* item, int) { return fefw_foundat
 int item_left(fefw_foundation::PluginMenuItem* item, int) { return fefw_foundation::MenuHost::handle_step(item, -1); }
 void item_dtor_complete(fefw_foundation::PluginMenuItem* item) { g_menu_host.handle_dtor(item, 0); }
 void item_dtor_deleting(fefw_foundation::PluginMenuItem* item) { g_menu_host.handle_dtor(item, 1); }
+#if defined(FEFW_GAME_CONFIG_MENU_VTABLE)
+void item_config_set_pane(fefw_foundation::PluginMenuItem* item) { g_menu_host.handle_config_set_pane(item); }
+#endif
 
 uintptr_t self_base() { return fefw_nx::find_module_base(reinterpret_cast<uintptr_t>(&self_base)); }
 
@@ -142,6 +145,29 @@ uintptr_t main_base() {
         plat.lock_fn = &reg_lock;
         plat.unlock_fn = &reg_unlock;
         menu_ok = g_menu_host.init(cfg, plat);
+#if defined(FEFW_GAME_CONFIG_MENU_VTABLE)
+        if (menu_ok) {
+            FefwConfigTabConfig ccfg{};
+            ccfg.config_menu_vtable = FEFW_GAME_CONFIG_MENU_VTABLE;
+            ccfg.config_set_tab_count = FEFW_GAME_CONFIG_SET_TAB_COUNT;
+            ccfg.config_set_child_visible = FEFW_GAME_CONFIG_SET_CHILD_VISIBLE;
+            ccfg.config_set_help_mid = FEFW_GAME_CONFIG_SET_HELP_MID;
+            ccfg.config_menu_reg = FEFW_GAME_CONFIG_MENU_REG;
+            ccfg.config_tab_max_off = FEFW_GAME_CONFIG_TAB_MAX_OFF;
+            ccfg.config_cur_tab_off = FEFW_GAME_CONFIG_CUR_TAB_OFF;
+            ccfg.config_layout_off = FEFW_GAME_CONFIG_LAYOUT_OFF;
+            ccfg.config_item_cat_off = FEFW_GAME_CONFIG_ITEM_CAT_OFF;
+            ccfg.config_item_pane_off = FEFW_GAME_CONFIG_ITEM_PANE_OFF;
+            ccfg.vt_set_pane = FEFW_GAME_VT_SET_PANE;
+            ccfg.vanilla_tab_count = FEFW_GAME_CONFIG_VANILLA_TABS;
+            ccfg.config_title_idx_reg = FEFW_GAME_CONFIG_TITLE_IDX_REG;
+            ccfg.config_title_mid_reg = FEFW_GAME_CONFIG_TITLE_MID_REG;
+            ccfg.config_title_out_reg = FEFW_GAME_CONFIG_TITLE_OUT_REG;
+            ccfg.config_hide_pane_va = FEFW_GAME_CONFIG_HIDE_PANE_VA;
+            ccfg.config_help_pane_va = FEFW_GAME_CONFIG_HELP_PANE_VA;
+            g_menu_host.init_config_tab(ccfg, reinterpret_cast<uint64_t>(&item_config_set_pane));
+        }
+#endif
     }
     g_main = base;
     fefw_nx::log("game services: main @ %p, menu service %s", reinterpret_cast<void*>(base),
@@ -310,6 +336,98 @@ int register_mid_hook(const char* name, FefwMidHookFn fn, void* user) {
 void on_system_menu(void*, uint64_t* ctx) {
     if (!main_base() || !g_menu_host.is_ready()) return;
     g_menu_host.on_system_menu(reinterpret_cast<void*>(ctx[FEFW_GAME_SYSTEM_MENU_REG]));
+}
+
+void on_config_menu_items(void*, uint64_t* ctx) {
+    if (!main_base() || !g_menu_host.is_config_tab_ready()) return;
+    g_menu_host.on_config_menu_items(reinterpret_cast<void*>(ctx[g_menu_host.config_tab_cfg().config_menu_reg]));
+}
+
+void on_config_tab_title_pre(void*, uint64_t* ctx) {
+    if (!main_base() || !g_menu_host.is_config_tab_ready()) return;
+    g_menu_host.on_config_tab_title_pre(ctx);
+}
+
+void on_config_tab_title_post(void*, uint64_t* ctx) {
+    if (!main_base() || !g_menu_host.is_config_tab_ready()) return;
+    g_menu_host.on_config_tab_title_post(ctx);
+}
+
+void on_config_item_set_pane(void*, uint64_t* ctx) {
+    if (!main_base() || !g_menu_host.is_config_tab_ready()) return;
+    g_menu_host.on_config_item_set_pane(reinterpret_cast<void*>(ctx[0]));
+}
+
+void on_config_select_help(void*, uint64_t* ctx) {
+    if (!main_base() || !g_menu_host.is_config_tab_ready()) return;
+    g_menu_host.on_config_select_help(reinterpret_cast<void*>(ctx[0]));
+}
+
+volatile int g_config_tab_hook_state = 0;  // 0 = unattempted, 1 = ok, -1 = failed
+
+bool ensure_config_tab_hooks() {
+    int st = __atomic_load_n(&g_config_tab_hook_state, __ATOMIC_ACQUIRE);
+    if (st != 0) return st > 0;
+    if (!main_base() || !g_menu_host.is_config_tab_ready()) {
+        __atomic_store_n(&g_config_tab_hook_state, -1, __ATOMIC_RELEASE);
+        return false;
+    }
+
+    struct HookSpec {
+        const char* name;
+        FefwMidHookFn fn;
+    };
+    static const HookSpec kSpecs[5] = {
+        {"config_menu_items", &on_config_menu_items},
+        {"config_tab_title_pre", &on_config_tab_title_pre},
+        {"config_tab_title_post", &on_config_tab_title_post},
+        {"config_item_set_pane", &on_config_item_set_pane},
+        {"config_select_help", &on_config_select_help},
+    };
+
+    // Phase 1: zero-side-effect pre-flight check across all 5 hook sites.
+    bool all_ok = true;
+    lock(&g_reg_lock);
+    for (int i = 0; i < 5; ++i) {
+        bool found = false;
+        for (int k = 0; k < kMidHookCount; ++k) {
+            if (strcmp(kMidHookSites[k].name, kSpecs[i].name) != 0) continue;
+#if defined(FEFW_HOOK_MODE_DYNAMIC) && FEFW_HOOK_MODE_DYNAMIC
+            if (!fefw_nx::dynpatch::can_install_site(kMidHookSites[k].va, kMidHookSites[k].insn)) {
+                found = false;
+                break;
+            }
+#endif
+            found = true;
+        }
+        if (!found) {
+            all_ok = false;
+            break;
+        }
+    }
+    unlock(&g_reg_lock);
+
+    if (!all_ok) {
+        fefw_nx::log("config tab: pre-flight failed (missing or unpatchable hook site)");
+        __atomic_store_n(&g_config_tab_hook_state, -1, __ATOMIC_RELEASE);
+        return false;
+    }
+
+    // Phase 2: commit all 5 hook registrations (never holding g_reg_lock across register_mid_hook).
+    for (int i = 0; i < 5; ++i) {
+        if (!register_mid_hook(kSpecs[i].name, kSpecs[i].fn, nullptr)) {
+            fefw_nx::log("config tab: failed to register '%s'", kSpecs[i].name);
+            __atomic_store_n(&g_config_tab_hook_state, -1, __ATOMIC_RELEASE);
+            return false;
+        }
+    }
+    __atomic_store_n(&g_config_tab_hook_state, 1, __ATOMIC_RELEASE);
+    return true;
+}
+
+int register_config_tab_provider(int order, FefwMenuProviderFn fn, void* user) {
+    if (!fn || !ensure_config_tab_hooks()) return 0;
+    return g_menu_host.register_config_tab_provider(order, fn, user);
 }
 
 int register_frame_callback(FefwFrameFn fn, void* user) {
@@ -526,6 +644,7 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     g_api.menu_is_open = &api_menu_is_open;
     g_api.register_mid_hook_ordered = &register_mid_hook_ordered;
     g_api.register_mid_hook_at = &register_mid_hook_at;
+    g_api.register_config_tab_provider = &register_config_tab_provider;
 
     memcpy(&g_api_v2, &g_api, offsetof(FefwApiV2Compat, get_buttons));
     g_api_v2.version = 2u;

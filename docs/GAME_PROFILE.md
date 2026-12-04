@@ -47,6 +47,10 @@ or `"0x..."` strings; keys starting with `_` and `note` fields are ignored.
     that is not in the profile simply returns 0, so plugins can degrade gracefully.
   - `system_menu` is used by the runtime itself for the System menu service (`register_system_menu_provider`,
     `register_menu_group_provider`, and `register_menu_group_provider_ordered`); `game.SYSTEM_MENU_REG` names the register holding the menu there.
+  - Optional tabbed Options/Config `Mods` tab service (`register_config_tab_provider`): when the profile provides
+    `config_menu_items`, `config_tab_title_pre`, `config_tab_title_post`, `config_item_set_pane`, `config_select_help`
+    plus `game.CONFIG_*` / `game.VT_SET_PANE` entries, plugins can add rows into an extra `Mods` tab in Options.
+    Profiles without these keys build normally and `register_config_tab_provider` simply returns `0`.
 - `game`: becomes `FEFW_GAME_<NAME>` macros in `build/nx/gen/fefw_game_offsets.h`, used by `nx/src/nx_game_hooks.cpp`.
 
 Everything else (main's build id, `.text` extent, `MOD0` offset, `.bss` tail boot-slot address, PLT/GOT slots of

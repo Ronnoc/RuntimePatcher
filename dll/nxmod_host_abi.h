@@ -33,6 +33,7 @@ typedef struct FefwHostGameConfig {
     uint32_t menu_resume_insn;
     uint32_t reserved;
     FefwMenuConfig menu;
+    FefwConfigTabConfig config_tab;
 } FefwHostGameConfig;
 
 typedef const FefwApi* (*FefwNxmodHostAttachFn)(const NxModApi* nx_api, const char* mod_dir,

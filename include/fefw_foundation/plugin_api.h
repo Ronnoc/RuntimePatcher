@@ -207,6 +207,13 @@ typedef struct FefwApi {
     // 0 on failure.
     int (*register_mid_hook_at)(uintptr_t main_rel_va, uint32_t expected_insn, int32_t order,
                                 FefwMidHookFn fn, void* user);
+
+    // (appended to version 3; check `size`) Registers a provider callback that populates rows inside the generic
+    // Options/Config "Mods" tab (ordered ascending by `order`; ties preserve registration order).
+    // Inside `fn(user, menu)`, call `menu_add_entry(menu, &entry)` as usual; rows automatically belong to the
+    // Mods tab, while submenus opened via `menu_open_submenu(item)` remain standard popups.
+    // Returns 1 on success, 0 if unavailable, full, or invalid.
+    int (*register_config_tab_provider)(int order, FefwMenuProviderFn fn, void* user);
 } FefwApi;
 
 #define FEFW_SETTINGS_NOT_READY (-2)

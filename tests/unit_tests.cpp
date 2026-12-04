@@ -262,6 +262,24 @@ struct FakeGameEnv {
     uint8_t fake_submenu_a[0x40]{};
     uint8_t fake_submenu_b[0x40]{};
     int submenu_seq = 0;
+    // Config tab fake calls
+    int set_tab_count_calls = 0;
+    int last_tab_count = -1;
+    int last_initial_tab = -1;
+    int orig_set_pane_calls = 0;
+    struct VisCall {
+        void* pane;
+        uintptr_t child_va;
+        uint64_t visible;
+    };
+    std::vector<VisCall> vis_calls;
+    struct HelpCall {
+        void* layout;
+        uintptr_t pane_va;
+        std::string text;
+    };
+    std::vector<HelpCall> help_calls;
+    std::vector<std::string> call_order;
 };
 
 static FakeGameEnv* g_fake_env = nullptr;
@@ -288,12 +306,37 @@ static uint64_t fake_call_game(uintptr_t addr, const uint64_t* args, int nargs) 
         ++e->refreshed;
         return 0;
     }
+    if (addr == base + 0x140) {  // config_set_tab_count(menu, count, initial_tab)
+        ++e->set_tab_count_calls;
+        e->last_tab_count = static_cast<int>(args[1]);
+        e->last_initial_tab = static_cast<int>(args[2]);
+        auto* m = reinterpret_cast<uint8_t*>(args[0]);
+        *reinterpret_cast<int32_t*>(m + 0x40) = static_cast<int32_t>(args[1] - 1);
+        *reinterpret_cast<int32_t*>(m + 0x44) = static_cast<int32_t>(args[2]);
+        return 0;
+    }
+    if (addr == base + 0x150) {  // config_set_child_visible(pane, child_name, visible)
+        e->vis_calls.push_back({reinterpret_cast<void*>(args[0]), static_cast<uintptr_t>(args[1]), args[2]});
+        e->call_order.push_back(args[2] ? "vis_show" : "vis_hide");
+        return 0;
+    }
+    if (addr == base + 0x160) {  // config_set_help_mid(layout, pane_path, text)
+        const char* txt = reinterpret_cast<const char*>(args[2]);
+        e->help_calls.push_back(
+            {reinterpret_cast<void*>(args[0]), static_cast<uintptr_t>(args[1]), txt ? std::string(txt) : ""});
+        return 0;
+    }
     if (addr == 0xDEAD0001ull) {
         ++e->dtor_calls[0];
         return 0;
     }
     if (addr == 0xDEAD0002ull) {
         ++e->dtor_calls[1];
+        return 0;
+    }
+    if (addr == 0xDEAD0003ull) {  // orig_set_pane
+        ++e->orig_set_pane_calls;
+        e->call_order.push_back("orig_set_pane");
         return 0;
     }
     return 0;
@@ -1533,6 +1576,239 @@ static void test_dynpatch_arm64() {
 
     // Verify FefwApi::register_mid_hook_at sits after register_mid_hook_ordered (ABI append-only invariant)
     CHECK(offsetof(FefwApi, register_mid_hook_at) > offsetof(FefwApi, register_mid_hook_ordered));
+    CHECK(offsetof(FefwApi, register_config_tab_provider) > offsetof(FefwApi, register_mid_hook_at));
+}
+
+static void test_menu_host_config_tab() {
+    FakeGameEnv env;
+    g_fake_env = &env;
+    env.fake_heap = reinterpret_cast<void*>(0x1234);
+    env.fake_heap_ptr = &env.fake_heap;
+    uintptr_t base = reinterpret_cast<uintptr_t>(env.mem);
+    *reinterpret_cast<void**>(env.mem + 0x200) = env.fake_heap_ptr;
+    uint64_t* fake_vt_prefix = reinterpret_cast<uint64_t*>(env.mem + 0x300);
+    fake_vt_prefix[2] = 0xDEAD0001ull;           // dtor[0]
+    fake_vt_prefix[3] = 0xDEAD0002ull;           // dtor[1]
+    fake_vt_prefix[2 + 0x80 / 8] = 0xDEAD0003ull;  // orig OnSetPane
+
+    FefwMenuConfig cfg{};
+    cfg.ui_heap_got = 0x200;
+    cfg.ui_alloc = 0x100;
+    cfg.ui_add_item = 0x110;
+    cfg.ui_submenu = 0x120;
+    cfg.ui_refresh = 0x130;
+    cfg.ui_item_vtable = 0x300;
+    cfg.ui_item_vtable_bytes = 0x248;
+    cfg.vt_text = 0x10;
+    cfg.vt_confirm = 0xC8;
+    cfg.vt_right = 0x138;
+    cfg.vt_left = 0x140;
+
+    MenuPlatform plat{};
+    plat.main_base = base;
+    plat.call_game = &fake_call_game;
+    plat.slot_text = 0xA001;
+    plat.slot_confirm = 0xA002;
+    plat.slot_left = 0xA003;
+    plat.slot_right = 0xA004;
+    plat.slot_dtor[0] = 0xA005;
+    plat.slot_dtor[1] = 0xA006;
+
+    MenuHost host;
+    CHECK(host.init(cfg, plat));
+    CHECK(!host.is_config_tab_ready());
+
+    FefwConfigTabConfig ccfg{};
+    ccfg.config_menu_vtable = 0x600;
+    ccfg.config_set_tab_count = 0x140;
+    ccfg.config_set_child_visible = 0x150;
+    ccfg.config_set_help_mid = 0x160;
+    ccfg.config_menu_reg = 19;
+    ccfg.config_tab_max_off = 0x40;
+    ccfg.config_cur_tab_off = 0x44;
+    ccfg.config_layout_off = 0x50;
+    ccfg.config_item_cat_off = 0x58;
+    ccfg.config_item_pane_off = 0x30;
+    ccfg.vt_set_pane = 0x80;
+    ccfg.vanilla_tab_count = 3;
+    ccfg.config_title_idx_reg = 8;
+    ccfg.config_title_mid_reg = 1;
+    ccfg.config_title_out_reg = 20;
+    ccfg.config_hide_pane_va = 0x700;
+    ccfg.config_help_pane_va = 0x720;
+
+    // Validation checks in init_config_tab()
+    CHECK(!host.init_config_tab(ccfg, 0));
+    {
+        FefwConfigTabConfig bad = ccfg;
+        bad.vanilla_tab_count = 0;
+        CHECK(!host.init_config_tab(bad, 0xB001));
+    }
+    {
+        FefwConfigTabConfig bad = ccfg;
+        bad.vt_set_pane = 0x84;  // unaligned
+        CHECK(!host.init_config_tab(bad, 0xB001));
+    }
+    {
+        FefwConfigTabConfig bad = ccfg;
+        bad.config_item_cat_off = sizeof(PluginMenuItem::native) - 4;  // OOB
+        CHECK(!host.init_config_tab(bad, 0xB001));
+    }
+    {
+        FefwConfigTabConfig bad = ccfg;
+        bad.config_title_out_reg = 31;  // invalid reg
+        CHECK(!host.init_config_tab(bad, 0xB001));
+    }
+
+    CHECK(host.init_config_tab(ccfg, 0xB001));
+    CHECK(host.is_config_tab_ready());
+    CHECK(!host.has_config_tab_providers());
+
+    // Prepare fake config menu and fake wrong-vtable menu
+    uint8_t config_menu[0x80]{};
+    *reinterpret_cast<uintptr_t*>(config_menu) = base + 0x600;
+    *reinterpret_cast<int32_t*>(config_menu + 0x40) = 2;  // max_tab_idx = 2
+    *reinterpret_cast<int32_t*>(config_menu + 0x44) = 1;  // cur_tab = 1
+
+    uint8_t other_menu[0x80]{};
+    *reinterpret_cast<uintptr_t*>(other_menu) = base + 0x680;  // wrong vtable
+    *reinterpret_cast<int32_t*>(other_menu + 0x40) = 2;
+    *reinterpret_cast<int32_t*>(other_menu + 0x44) = 3;
+
+    // Zero providers -> no-op everywhere
+    host.on_config_menu_items(config_menu);
+    CHECK(env.set_tab_count_calls == 0);
+    {
+        uint64_t regs[31]{};
+        regs[8] = 3;
+        regs[1] = 0x1111;
+        regs[20] = 0x2222;
+        host.on_config_tab_title_pre(regs);
+        host.on_config_tab_title_post(regs);
+        CHECK(regs[1] == 0x1111 && regs[20] == 0x2222);
+    }
+
+    // Register 3 providers out of order: verify ascending order + add_entry patching
+    struct ProvCtx {
+        MenuHost* host;
+        std::vector<std::string>* order_log;
+        const char* tag;
+        FefwMenuEntry entry;
+    };
+    std::vector<std::string> order_log;
+    auto prov_fn = [](void* u, void* menu) {
+        auto* c = static_cast<ProvCtx*>(u);
+        c->order_log->push_back(c->tag);
+        c->host->add_entry(menu, &c->entry);
+    };
+    auto text_fn = [](void* u, void*) -> const char* { return static_cast<const char*>(u); };
+    ProvCtx p_late{&host, &order_log, "late", {text_fn, nullptr, const_cast<char*>("late")}};
+    ProvCtx p_early{&host, &order_log, "early", {text_fn, nullptr, const_cast<char*>("early")}};
+    ProvCtx p_mid{&host, &order_log, "mid", {text_fn, nullptr, const_cast<char*>("mid")}};
+
+    CHECK(host.register_config_tab_provider(10, prov_fn, &p_late) == 1);
+    CHECK(host.register_config_tab_provider(-5, prov_fn, &p_early) == 1);
+    CHECK(host.register_config_tab_provider(0, prov_fn, &p_mid) == 1);
+    CHECK(host.has_config_tab_providers());
+
+    // Wrong vtable menu is rejected cleanly
+    host.on_config_menu_items(other_menu);
+    CHECK(env.set_tab_count_calls == 0 && env.added.empty());
+    host.on_config_select_help(other_menu);
+    CHECK(env.help_calls.empty());
+
+    // First open on config menu with cur_tab = 1 -> SetTabCount(4, 1) and rows added in sorted order
+    host.on_config_menu_items(config_menu);
+    CHECK(env.set_tab_count_calls == 1 && env.last_tab_count == 4 && env.last_initial_tab == 1);
+    CHECK(order_log.size() == 3 && order_log[0] == "early" && order_log[1] == "mid" && order_log[2] == "late");
+    CHECK(env.added.size() == 3 && host.live_rows() == 3);
+
+    // Verify category_ptr points to byte 3 and vt[vt_set_pane/8] == 0xB001 on config-tab rows
+    PluginMenuItem* row0 = env.added[0].second;
+    const uint8_t* cat_ptr = *reinterpret_cast<const uint8_t**>(row0->native + 0x58);
+    CHECK(cat_ptr != nullptr && *cat_ptr == 3);
+    uint64_t* vt0 = *reinterpret_cast<uint64_t**>(row0->native);
+    CHECK(vt0[0x80 / 8] == 0xB001ull);
+
+    // Submenu opened from a config-tab row must NOT get category_ptr or vt_set_pane patched
+    void* sub = host.open_submenu(row0);
+    CHECK(sub == env.fake_submenu_a);
+    static const FefwMenuEntry kSubEntry = {[](void*, void*) -> const char* { return "Sub"; }, nullptr, nullptr};
+    auto* sub_row = static_cast<PluginMenuItem*>(host.add_entry(sub, &kSubEntry));
+    CHECK(sub_row != nullptr);
+    CHECK(*reinterpret_cast<const uint8_t**>(sub_row->native + 0x58) == nullptr);
+    uint64_t* sub_vt = *reinterpret_cast<uint64_t**>(sub_row->native);
+    CHECK(sub_vt[0x80 / 8] == 0xDEAD0003ull);
+
+    // handle_config_set_pane chains orig_set_pane first, then hides pane child
+    void* fake_pane = reinterpret_cast<void*>(0x8888);
+    *reinterpret_cast<void**>(row0->native + 0x30) = fake_pane;
+    host.handle_config_set_pane(row0);
+    CHECK(env.orig_set_pane_calls == 1);
+    CHECK(env.vis_calls.size() == 1 && env.vis_calls[0].pane == fake_pane &&
+          env.vis_calls[0].child_va == base + 0x700 && env.vis_calls[0].visible == 0);
+    CHECK(env.call_order.size() == 2 && env.call_order[0] == "orig_set_pane" && env.call_order[1] == "vis_hide");
+
+    // on_config_item_set_pane restores visibility to 1
+    host.on_config_item_set_pane(fake_pane);
+    CHECK(env.vis_calls.size() == 2 && env.vis_calls[1].visible == 1);
+
+    // Tab title pre/post: tabs 0..2 untouched; tab 3 -> "" (pre) and "Mods" (post)
+    for (uint64_t t = 0; t < 3; ++t) {
+        uint64_t regs[31]{};
+        regs[8] = t;
+        regs[1] = 0x3333;
+        regs[20] = 0x4444;
+        host.on_config_tab_title_pre(regs);
+        host.on_config_tab_title_post(regs);
+        CHECK(regs[1] == 0x3333 && regs[20] == 0x4444);
+    }
+    {
+        uint64_t regs[31]{};
+        regs[8] = 3;
+        regs[1] = 0x3333;
+        regs[20] = 0x4444;
+        host.on_config_tab_title_pre(regs);
+        CHECK(regs[1] != 0x3333 && std::strcmp(reinterpret_cast<const char*>(regs[1]), "") == 0);
+        host.on_config_tab_title_post(regs);
+        CHECK(std::strcmp(reinterpret_cast<const char*>(regs[20]), "Mods") == 0);
+    }
+
+    // on_config_select_help ignores vanilla tabs 0..2 and clears help text on tab 3
+    *reinterpret_cast<int32_t*>(config_menu + 0x44) = 2;
+    host.on_config_select_help(config_menu);
+    CHECK(env.help_calls.empty());
+    *reinterpret_cast<int32_t*>(config_menu + 0x44) = 3;
+    host.on_config_select_help(config_menu);
+    CHECK(env.help_calls.size() == 1 && env.help_calls[0].layout == config_menu + 0x50 &&
+          env.help_calls[0].pane_va == base + 0x720 && env.help_calls[0].text.empty());
+
+    // cur_tab out-of-range clamp on SetTabCount
+    *reinterpret_cast<int32_t*>(config_menu + 0x40) = 2;
+    *reinterpret_cast<int32_t*>(config_menu + 0x44) = 99;
+    int closed_count = 0;
+    CHECK(host.register_menu_closed_callback([](void* u) { ++*static_cast<int*>(u); }, &closed_count) == 1);
+
+    // P0-1 RebuildItems regression: destroy all 4 live rows -> live_rows == 0 -> immediately rebuild same frame
+    for (auto& pair : env.added) host.handle_dtor(pair.second, 1);
+    CHECK(host.live_rows() == 0);
+    env.added.clear();
+    host.on_config_menu_items(config_menu);
+    CHECK(env.set_tab_count_calls == 2 && env.last_initial_tab == 0);  // 99 clamped to 0
+    CHECK(host.live_rows() == 3);
+    host.flush_menu_closed();
+    CHECK(closed_count == 0);  // must NOT fire menu_closed on RebuildItems!
+
+    // True menu close: destroy all rebuilt rows -> flush_menu_closed fires once
+    for (auto& pair : env.added) host.handle_dtor(pair.second, 1);
+    CHECK(host.live_rows() == 0);
+    host.flush_menu_closed();
+    CHECK(closed_count == 1);
+    host.flush_menu_closed();
+    CHECK(closed_count == 1);
+
+    for (auto* p : env.allocated) delete p;
+    g_fake_env = nullptr;
 }
 
 int main() {
@@ -1559,6 +1835,7 @@ int main() {
     test_menu_host_live_rows_and_api_layout();
     test_ordered_mid_hook_list();
     test_dynpatch_arm64();
+    test_menu_host_config_tab();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
