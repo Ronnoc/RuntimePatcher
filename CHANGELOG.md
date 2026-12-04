@@ -4,6 +4,9 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+- Fixed PC host `call_game` / `call_game_sret` (`dll/nxmod_runtime_patcher.cpp`) leaking the active hook's link
+  register (`x30`) into nested guest calls: save, zero, and restore `x30` around `call_guest` so callee entry-hooks
+  that check caller LR do not misidentify plugin-originated calls as native call sites.
 - Added automatic main-worktree fallback for gitignored `romfs/` assets in `build_emulator_mod.py`:
   when building from a linked git worktree, gitignored files under `romfs/` in the main checkout are
   staged into `<pkg>/romfs/` unless already present in the worktree (tracked deletions/edits in the

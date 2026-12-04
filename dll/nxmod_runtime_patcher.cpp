@@ -251,11 +251,22 @@ void api_log(const char* fmt, ...) {
     va_end(ap);
 }
 
+// Isolate guest calls from the active hook's link register (x30): call_guest preserves x30,
+// which would otherwise leak the hook site's return address into callee entry-hooks that inspect
+// the caller LR. Recompiled RET returns via host C++ flow and never reads x30.
+struct GuestCallLrGuard {
+    NxCtx* ctx;
+    uint64_t saved_lr;
+    explicit GuestCallLrGuard(NxCtx* c) : ctx(c), saved_lr(NxModRegs(c)[30]) { NxModRegs(c)[30] = 0; }
+    ~GuestCallLrGuard() { NxModRegs(ctx)[30] = saved_lr; }
+};
+
 uint64_t api_call_game(uintptr_t addr, const uint64_t* args, int nargs) {
     if (!t_ctx) {
         logf(1, "call_game(0x%llx) outside a runtime callback: not called", static_cast<unsigned long long>(addr));
         return 0;
     }
+    GuestCallLrGuard lr_guard(t_ctx);
     return g_host_nx->call_guest(t_ctx, addr, args, nargs);
 }
 
@@ -265,6 +276,7 @@ uint64_t api_call_game_sret(uintptr_t addr, void* result, const uint64_t* args, 
              static_cast<unsigned long long>(addr));
         return 0;
     }
+    GuestCallLrGuard lr_guard(t_ctx);
     uint64_t saved = NxModRegs(t_ctx)[8];
     NxModRegs(t_ctx)[8] = reinterpret_cast<uint64_t>(result);
     uint64_t r = g_host_nx->call_guest(t_ctx, addr, args, nargs);
@@ -309,7 +321,7 @@ struct MidSiteSlot {
 // Heap-allocated per-site slots: pointers remain stable across vector growth (no artificial site cap).
 std::vector<std::unique_ptr<MidSiteSlot>> g_mid_sites;
 
-// call_guest keeps the caller's x30, so a game call a hook makes can reach the same hook again.
+// A game call a hook makes can reach the same hook again.
 // Skip a hook site that is already running on this thread to prevent infinite recursion.
 thread_local std::vector<const MidSiteSlot*> t_active_mid_sites;
 
