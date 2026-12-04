@@ -46,7 +46,7 @@ def mid_hook_exports(mid_hooks):
 def _pc_relative(insn):
     """True for instructions that cannot be executed from another address unchanged."""
     return ((insn & 0x7C000000) == 0x14000000      # B / BL
-            or (insn & 0xFF000010) == 0x54000000   # B.cond
+            or (insn & 0xFF000000) == 0x54000000   # B.cond / BC.cond
             or (insn & 0x7E000000) == 0x34000000   # CBZ / CBNZ
             or (insn & 0x7E000000) == 0x36000000   # TBZ / TBNZ
             or (insn & 0x1F000000) == 0x10000000   # ADR / ADRP
@@ -253,14 +253,18 @@ def _enc_br(rn):
     return 0xD61F0000 | (rn << 5)
 
 
-def build(nx_dir, out_dir, profile, clang, lld, mount="Contents"):
+def build(nx_dir, out_dir, profile, clang, lld, mount="Contents", hook_mode="static"):
+    if hook_mode not in ("static", "dynamic"):
+        raise SystemExit(f"[!] invalid hook_mode: {hook_mode}")
     boot_dir = os.path.join(nx_dir, "boot")
     os.makedirs(out_dir, exist_ok=True)
 
     m = profile["main"]
     syms_off = profile["sdk"]["syms"]
     offs = {macro: syms_off[name] for macro, name in SDK_SYMS.items()}
-    mid_hooks = profile["mid_hooks"]
+    mid_hooks = profile["mid_hooks"] if hook_mode == "static" else []
+    if hook_mode == "static" and len(mid_hooks) > MAX_MID_HOOKS:
+        raise SystemExit(f"[!] too many static mid hooks ({len(mid_hooks)} > {MAX_MID_HOOKS}); use --hook-mode dynamic")
     for key in ("mod0", "text_pages", "slot_va"):
         if key not in m:
             raise SystemExit(f"[!] game profile missing main.{key}; rebuild it from the game exefs (--game-exefs + --hooks)")
@@ -296,49 +300,50 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents"):
         emit(_enc_add_imm(16, 16, got_va & 0xFFF))
         emit(_enc_br(17))
 
-    # 2. Shared mid-hook trampoline: computes hook index k from return address x30 (stubs are fixed 20B stride),
-    #    forwards to subsdk9::fefw_boot_mid_common via slot[1], propagates any ctx[30] modification, or no-ops if 0.
-    mid_tramp_va = cave_va + len(cave) * 4
-    mid_tramp_insns = 22
-    stubs_base = mid_tramp_va + mid_tramp_insns * 4
-    fallback_va = mid_tramp_va + 20 * 4
-    emit(0xA9B007E0)                                       # +0x00: stp  x0, x1, [sp, #-0x100]!
-    emit(_enc_ldr_u64(31, 1, 0x100))                       # +0x04: ldr  x1, [sp, #0x100]      ; orig x30 saved by stub
-    emit(_enc_str_u64(31, 1, 0xF0))                        # +0x08: str  x1, [sp, #0xf0]       ; ctx[30] = orig x30
-    emit(_enc_adr(mid_tramp_va + 0x0C, stubs_base + 8, 0)) # +0x0C: adr  x0, stubs_base + 8    ; &stub[0] + 8
-    emit(0xCB0003C0)                                       # +0x10: sub  x0, x30, x0           ; k * 20
-    emit(_enc_movz_x(1, 20))                               # +0x14: mov  x1, #20
-    emit(0x9AC10800)                                       # +0x18: udiv x0, x0, x1            ; k
-    emit(_enc_add_imm(0, 0, len(PLT_HOOKS)))               # +0x1C: add  x0, x0, #PLT_COUNT    ; hook index
-    emit(_enc_adrp(mid_tramp_va + 0x20, slot_va, 1))       # +0x20: adrp x1, slot_va
-    emit(_enc_ldr_u64(1, 1, (slot_va + 8) & 0xFFF))        # +0x24: ldr  x1, [x1, #(slot_va+8)&0xfff]
-    emit(_enc_cbz(1, mid_tramp_va + 0x28, fallback_va))    # +0x28: cbz  x1, fallback_va
-    emit(_enc_str_u64(31, 30, 0x108))                      # +0x2C: str  x30, [sp, #0x108]     ; save stub return addr
-    emit(0xD63F0020)                                       # +0x30: blr  x1                    ; fefw_boot_mid_common
-    emit(_enc_ldr_u64(31, 30, 0xF0))                       # +0x34: ldr  x30, [sp, #0xf0]      ; final ctx[30]
-    emit(_enc_str_u64(31, 30, 0x100))                      # +0x38: str  x30, [sp, #0x100]     ; for stub's post-ldr
-    emit(_enc_ldr_u64(31, 30, 0x108))                      # +0x3C: ldr  x30, [sp, #0x108]     ; reload stub return addr
-    emit(0x910403FF)                                       # +0x40: add  sp, sp, #0x100        ; release ctx frame
-    emit(0xD65F03C0)                                       # +0x44: ret                        ; -> stub + 8
-    emit(0xD503201F)                                       # +0x48: nop                        ; align pad
-    emit(0xD503201F)                                       # +0x4C: nop                        ; align pad
-    assert cave_va + len(cave) * 4 == fallback_va
-    emit(0xA8D007E0)                                       # +0x50: ldp  x0, x1, [sp], #0x100  ; subsdk9-absent fallback
-    emit(0xD65F03C0)                                       # +0x54: ret                        ; -> stub + 8
-    assert cave_va + len(cave) * 4 == stubs_base
-
-    # 3. Compact 20-byte per-site mid-hook stubs (5 insns each): save x30, call shared trampoline, restore x30,
-    #    run displaced insn with original sp & x0..x30, resume at va+4.
     mid_stub_vas = []
-    for k, (_name, va, insn) in enumerate(mid_hooks):
-        stub_va = cave_va + len(cave) * 4
-        assert stub_va == stubs_base + k * 20
-        mid_stub_vas.append(stub_va)
-        emit(0xF81F0FFE)                                   # +0x00: str  x30, [sp, #-0x10]!
-        emit(_enc_b(stub_va + 0x04, mid_tramp_va, link=True))  # +0x04: bl mid_tramp_va
-        emit(0xF84107FE)                                   # +0x08: ldr  x30, [sp], #0x10
-        emit(insn)                                         # +0x0C: <displaced insn>
-        emit(_enc_b(stub_va + 0x10, va + 4))               # +0x10: b    va + 4
+    if mid_hooks:
+        # 2. Shared mid-hook trampoline: computes hook index k from return address x30 (stubs are fixed 20B stride),
+        #    forwards to subsdk9::fefw_boot_mid_common via slot[1], propagates any ctx[30] modification, or no-ops if 0.
+        mid_tramp_va = cave_va + len(cave) * 4
+        mid_tramp_insns = 22
+        stubs_base = mid_tramp_va + mid_tramp_insns * 4
+        fallback_va = mid_tramp_va + 20 * 4
+        emit(0xA9B007E0)                                       # +0x00: stp  x0, x1, [sp, #-0x100]!
+        emit(_enc_ldr_u64(31, 1, 0x100))                       # +0x04: ldr  x1, [sp, #0x100]      ; orig x30 saved by stub
+        emit(_enc_str_u64(31, 1, 0xF0))                        # +0x08: str  x1, [sp, #0xf0]       ; ctx[30] = orig x30
+        emit(_enc_adr(mid_tramp_va + 0x0C, stubs_base + 8, 0)) # +0x0C: adr  x0, stubs_base + 8    ; &stub[0] + 8
+        emit(0xCB0003C0)                                       # +0x10: sub  x0, x30, x0           ; k * 20
+        emit(_enc_movz_x(1, 20))                               # +0x14: mov  x1, #20
+        emit(0x9AC10800)                                       # +0x18: udiv x0, x0, x1            ; k
+        emit(_enc_add_imm(0, 0, len(PLT_HOOKS)))               # +0x1C: add  x0, x0, #PLT_COUNT    ; hook index
+        emit(_enc_adrp(mid_tramp_va + 0x20, slot_va, 1))       # +0x20: adrp x1, slot_va
+        emit(_enc_ldr_u64(1, 1, (slot_va + 8) & 0xFFF))        # +0x24: ldr  x1, [x1, #(slot_va+8)&0xfff]
+        emit(_enc_cbz(1, mid_tramp_va + 0x28, fallback_va))    # +0x28: cbz  x1, fallback_va
+        emit(_enc_str_u64(31, 30, 0x108))                      # +0x2C: str  x30, [sp, #0x108]     ; save stub return addr
+        emit(0xD63F0020)                                       # +0x30: blr  x1                    ; fefw_boot_mid_common
+        emit(_enc_ldr_u64(31, 30, 0xF0))                       # +0x34: ldr  x30, [sp, #0xf0]      ; final ctx[30]
+        emit(_enc_str_u64(31, 30, 0x100))                      # +0x38: str  x30, [sp, #0x100]     ; for stub's post-ldr
+        emit(_enc_ldr_u64(31, 30, 0x108))                      # +0x3C: ldr  x30, [sp, #0x108]     ; reload stub return addr
+        emit(0x910403FF)                                       # +0x40: add  sp, sp, #0x100        ; release ctx frame
+        emit(0xD65F03C0)                                       # +0x44: ret                        ; -> stub + 8
+        emit(0xD503201F)                                       # +0x48: nop                        ; align pad
+        emit(0xD503201F)                                       # +0x4C: nop                        ; align pad
+        assert cave_va + len(cave) * 4 == fallback_va
+        emit(0xA8D007E0)                                       # +0x50: ldp  x0, x1, [sp], #0x100  ; subsdk9-absent fallback
+        emit(0xD65F03C0)                                       # +0x54: ret                        ; -> stub + 8
+        assert cave_va + len(cave) * 4 == stubs_base
+
+        # 3. Compact 20-byte per-site mid-hook stubs (5 insns each): save x30, call shared trampoline, restore x30,
+        #    run displaced insn with original sp & x0..x30, resume at va+4.
+        for k, (_name, va, insn) in enumerate(mid_hooks):
+            stub_va = cave_va + len(cave) * 4
+            assert stub_va == stubs_base + k * 20
+            mid_stub_vas.append(stub_va)
+            emit(0xF81F0FFE)                                   # +0x00: str  x30, [sp, #-0x10]!
+            emit(_enc_b(stub_va + 0x04, mid_tramp_va, link=True))  # +0x04: bl mid_tramp_va
+            emit(0xF84107FE)                                   # +0x08: ldr  x30, [sp], #0x10
+            emit(insn)                                         # +0x0C: <displaced insn>
+            emit(_enc_b(stub_va + 0x10, va + 4))               # +0x10: b    va + 4
 
     cave_bytes = struct.pack(f"<{len(cave)}I", *cave)
     if cave_va + len(cave_bytes) > cave_end:
@@ -361,10 +366,9 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents"):
         f.write(f'#define FEFW_MOUNT "{mount}"\n')
         f.write(f'#define FEFW_NRO_PATH "{mount}:/fefw/runtime_patcher.nro"\n')
         f.write(f'#define FEFW_NRR_PATH "{mount}:/fefw/runtime_patcher.nrr"\n')
-        # Mid hook names ("fefw_mid_<k>", mid_hook_exports) are built by boot.c's hook_name(), not stored per hook.
-        if len(mid_hooks) > MAX_MID_HOOKS:
-            raise SystemExit(f"[!] too many mid hooks ({len(mid_hooks)} > {MAX_MID_HOOKS})")
-        f.write(f"#define FEFW_PLT_HOOK_COUNT {len(PLT_HOOKS)}ul\n#define FEFW_MID_HOOK_COUNT {len(mid_hooks)}ul\n")
+        # Keep subsdk9 unified across static and dynamic installs: always reserve MAX_MID_HOOKS (128)
+        # cache slots in subsdk9 (~1 KiB .bss, unused in dynamic mode) so one game-exefs subsdk9 serves both.
+        f.write(f"#define FEFW_PLT_HOOK_COUNT {len(PLT_HOOKS)}ul\n#define FEFW_MID_HOOK_COUNT {MAX_MID_HOOKS}ul\n")
         f.write("#define FEFW_HOOK_NAME_CASES \\\n")
         f.write("".join(f'    case {i}: return "{exp}"; \\\n' for i, (_, exp) in enumerate(PLT_HOOKS)) + "\n")
 
@@ -408,8 +412,8 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents"):
             chunk = data[k:k + 0xFFFF]
             ips += struct.pack(">IH", va + 0x100 + k, len(chunk)) + chunk
     ips += b"EEOF"
-    print(f"[+] NRO bootstrap: layout-independent (main cave 0x{cave_va:x}+0x{len(cave_bytes):x}/0x{cave_end - cave_va:x}, "
-          f"slot 0x{slot_va:x}), {len(PLT_IMPORTS)} PLT redirects, {len(mid_hooks)} mid hooks")
+    print(f"[+] NRO bootstrap ({hook_mode}): layout-independent (main cave 0x{cave_va:x}+0x{len(cave_bytes):x}/0x{cave_end - cave_va:x}, "
+          f"slot 0x{slot_va:x}), {len(PLT_IMPORTS)} PLT redirects, {len(mid_hooks)} static mid hooks")
     return m["build_id"], bytes(ips), records, nso_path
 
 

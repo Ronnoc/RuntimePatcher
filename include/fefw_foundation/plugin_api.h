@@ -196,6 +196,17 @@ typedef struct FefwApi {
     // register_mid_hook uses `order = 0`, so negative values run before default hooks and positive values
     // run after them. Returns 0 if no hook site matches or the callback table is full.
     int (*register_mid_hook_ordered)(const char* name, int32_t order, FefwMidHookFn fn, void* user);
+
+    // (appended to version 3; check `size`) Installs an ordered mid-function hook at main-relative `main_rel_va`.
+    // In Switch dynamic mode (--hook-mode dynamic), patches `main + main_rel_va` on demand (verifying
+    // `expected_insn` when non-zero and rejecting zero, PC-relative, or exclusive-access instructions).
+    // Note: live patching mutates `main + main_rel_va`, so avoid calling this from `fefw_plugin_main` on
+    // addresses that later plugins inspect in `kSignatures[]` (defer to `register_plugins_ready_callback`
+    // if needed). In Switch static mode or PC recompilation, attaches only if a pre-defined hook site exists
+    // at `main_rel_va` (verifying `expected_insn` when non-zero); otherwise returns 0. Returns 1 on success,
+    // 0 on failure.
+    int (*register_mid_hook_at)(uintptr_t main_rel_va, uint32_t expected_insn, int32_t order,
+                                FefwMidHookFn fn, void* user);
 } FefwApi;
 
 #define FEFW_SETTINGS_NOT_READY (-2)

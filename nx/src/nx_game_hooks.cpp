@@ -16,6 +16,7 @@
 #include "fefw_foundation/plugin_api.h"
 #include "fefw_foundation/plugin_host_core.h"
 #include "fefw_game_offsets.h"
+#include "nx_dynpatch.h"
 #include "nx_runtime.h"
 #include "nx_settings.h"
 
@@ -199,13 +200,46 @@ struct FrameCallback {
 FrameCallback g_frame_callbacks[kMaxCallbacks];
 int g_frame_callback_count = 0;
 
-// Mid-function hook slots: slot k is the k-th `mid_hooks` entry of the game profile, entered through the export
-// fefw_mid_<k>. Names (FEFW_MID_HOOK_NAMES) come from the profile, so no hook site is known to this code.
+// Mid-function hook sites from the game profile (FEFW_MID_HOOK_SITES).
+struct MidHookSiteDef {
+    const char* name;
+    uintptr_t va;
+    uint32_t insn;
+};
+const MidHookSiteDef kMidHookSites[] = {FEFW_MID_HOOK_SITES{"", 0, 0}};
+constexpr int kMidHookCount = static_cast<int>(sizeof(kMidHookSites) / sizeof(kMidHookSites[0])) - 1;
+
+#if defined(FEFW_HOOK_MODE_DYNAMIC) && FEFW_HOOK_MODE_DYNAMIC
+
+int register_mid_hook_at(uintptr_t main_rel_va, uint32_t expected_insn, int32_t order, FefwMidHookFn fn, void* user) {
+    if (!fn) return 0;
+    lock(&g_reg_lock);
+    fefw_foundation::OrderedMidHookList* list = nullptr;
+    int slot = fefw_nx::dynpatch::install_site(main_rel_va, expected_insn, &list);
+    int ok = (slot >= 0 && list && list->insert(order, fn, user)) ? 1 : 0;
+    unlock(&g_reg_lock);
+    return ok;
+}
+
+int register_mid_hook_ordered(const char* name, int32_t order, FefwMidHookFn fn, void* user) {
+    if (!name || !fn) return 0;
+    int added = 0;
+    lock(&g_reg_lock);
+    for (int k = 0; k < kMidHookCount; ++k) {
+        if (strcmp(kMidHookSites[k].name, name) != 0) continue;
+        fefw_foundation::OrderedMidHookList* list = nullptr;
+        int slot = fefw_nx::dynpatch::install_site(kMidHookSites[k].va, kMidHookSites[k].insn, &list);
+        if (slot >= 0 && list && list->insert(order, fn, user)) ++added;
+    }
+    unlock(&g_reg_lock);
+    return added > 0;
+}
+
+#else  // Static IPS mid-hook mode
+
 constexpr int kMidSlots = FEFW_MAX_MID_HOOKS;
 constexpr int kMaxActiveThreadsPerSite = 8;
-const char* const kMidHookNames[] = {FEFW_MID_HOOK_NAMES};
-constexpr int kMidHookCount = static_cast<int>(sizeof(kMidHookNames) / sizeof(kMidHookNames[0])) - 1;  // last: ""
-static_assert(kMidHookCount <= kMidSlots, "game profile has more mid hooks than slots");
+static_assert(kMidHookCount <= kMidSlots, "game profile has more mid hooks than static slots");
 fefw_foundation::OrderedMidHookList g_mid_hooks[kMidSlots];
 volatile uintptr_t g_mid_active_tid[kMidSlots][kMaxActiveThreadsPerSite];
 
@@ -215,20 +249,29 @@ uintptr_t current_thread_id() {
     return tid;
 }
 
+int register_mid_hook_at(uintptr_t main_rel_va, uint32_t expected_insn, int32_t order, FefwMidHookFn fn, void* user) {
+    if (!fn) return 0;
+    int added = 0;
+    lock(&g_reg_lock);
+    for (int k = 0; k < kMidHookCount; ++k) {
+        if (kMidHookSites[k].va != main_rel_va) continue;
+        if (expected_insn != 0 && kMidHookSites[k].insn != expected_insn) continue;
+        if (g_mid_hooks[k].insert(order, fn, user)) ++added;
+    }
+    unlock(&g_reg_lock);
+    return added > 0 ? 1 : 0;
+}
+
 int register_mid_hook_ordered(const char* name, int32_t order, FefwMidHookFn fn, void* user) {
     if (!name || !fn) return 0;
     int added = 0;
     lock(&g_reg_lock);
     for (int k = 0; k < kMidHookCount; ++k) {
-        if (strcmp(kMidHookNames[k], name) != 0) continue;
+        if (strcmp(kMidHookSites[k].name, name) != 0) continue;
         if (g_mid_hooks[k].insert(order, fn, user)) ++added;
     }
     unlock(&g_reg_lock);
     return added > 0;
-}
-
-int register_mid_hook(const char* name, FefwMidHookFn fn, void* user) {
-    return register_mid_hook_ordered(name, 0, fn, user);
 }
 
 void run_mid_hooks(int slot, uint64_t* ctx) {
@@ -254,6 +297,12 @@ void run_mid_hooks(int slot, uint64_t* ctx) {
     if (claimed >= 0) {
         __atomic_store_n(&g_mid_active_tid[slot][claimed], 0, __ATOMIC_RELEASE);
     }
+}
+
+#endif  // FEFW_HOOK_MODE_DYNAMIC
+
+int register_mid_hook(const char* name, FefwMidHookFn fn, void* user) {
+    return register_mid_hook_ordered(name, 0, fn, user);
 }
 
 // The System menu service: the profile's "system_menu" hook site, where the menu container is in register
@@ -436,10 +485,14 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     if (!list_dir(dir, &collect_nro, &list) || list.count == 0) return;
     sort_plugin_names(list);
 
+    uintptr_t mb = main_base();
+#if defined(FEFW_HOOK_MODE_DYNAMIC) && FEFW_HOOK_MODE_DYNAMIC
+    fefw_nx::dynpatch::init(mb, static_cast<size_t>(FEFW_MAIN_TEXT_SIZE));
+#endif
     register_mid_hook("system_menu", &on_system_menu, nullptr);
     g_api.version = FEFW_PLUGIN_API_VERSION;
     g_api.size = sizeof(FefwApi);
-    g_api.main_base = main_base();
+    g_api.main_base = mb;
     g_api.log = &api_log;
     g_api.register_system_menu_provider = &register_system_menu_provider;
     g_api.register_frame_callback = &register_frame_callback;
@@ -472,6 +525,7 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     g_api.host_realloc = &api_host_realloc;
     g_api.menu_is_open = &api_menu_is_open;
     g_api.register_mid_hook_ordered = &register_mid_hook_ordered;
+    g_api.register_mid_hook_at = &register_mid_hook_at;
 
     memcpy(&g_api_v2, &g_api, offsetof(FefwApiV2Compat, get_buttons));
     g_api_v2.version = 2u;
@@ -566,6 +620,7 @@ FEFW_EXPORT void fefw_hid_GetNpadStateFullKey(nn::hid::NpadFullKeyState* s, cons
 }
 #endif
 
+#if !(defined(FEFW_HOOK_MODE_DYNAMIC) && FEFW_HOOK_MODE_DYNAMIC)
 // Mid-function hook entry points, one per profile slot (the bootstrap looks them up by name).
 #define FEFW_MID_ENTRY(k) \
     FEFW_EXPORT void fefw_mid_##k(uint64_t* ctx) { if ((k) < kMidHookCount) run_mid_hooks((k), ctx); }
@@ -586,5 +641,6 @@ FEFW_MID_ENTRY(104) FEFW_MID_ENTRY(105) FEFW_MID_ENTRY(106) FEFW_MID_ENTRY(107) 
 FEFW_MID_ENTRY(112) FEFW_MID_ENTRY(113) FEFW_MID_ENTRY(114) FEFW_MID_ENTRY(115) FEFW_MID_ENTRY(116) FEFW_MID_ENTRY(117) FEFW_MID_ENTRY(118) FEFW_MID_ENTRY(119)
 FEFW_MID_ENTRY(120) FEFW_MID_ENTRY(121) FEFW_MID_ENTRY(122) FEFW_MID_ENTRY(123) FEFW_MID_ENTRY(124) FEFW_MID_ENTRY(125) FEFW_MID_ENTRY(126) FEFW_MID_ENTRY(127)
 #undef FEFW_MID_ENTRY
+#endif
 
 }  // extern "C"

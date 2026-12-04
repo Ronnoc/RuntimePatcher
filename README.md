@@ -50,9 +50,16 @@ python tools/fetch_third_party.py                 # once: musl + libc++ headers
 python tools/build_emulator_mod.py all --deploy   # build foundation (NRO loader) + mods in ./mods, install
 ```
 
-- **NRO loader (default):** `FEFW_RuntimePatcher` ships `exefs/<main build id>.ips` (redirects main's `nn::fs` PLT
-  entries and the mid hook sites), `exefs/subsdk9` (the small bootstrap those branch into) and
-  `romfs/fefw/runtime_patcher.nro|nrr`, loaded after boot through the game's own `nn::ro`.
+- **NRO loader (default):** `FEFW_RuntimePatcher` ships `exefs/<main build id>.ips`, `exefs/subsdk9` (the small
+  unified bootstrap those branch into) and `romfs/fefw/runtime_patcher.nro|nrr`, loaded after boot through the game's
+  own `nn::ro`. Two mid-hook installation modes are supported:
+  - `--hook-mode static` (default): `exefs/<main build id>.ips` redirects both the 8 `nn::fs`/`nn::hid` PLT entries
+    and up to 128 static mid-function hook sites in `main`'s `.text` tail cave; no `main.npdm` patch required.
+  - `--hook-mode dynamic`: `exefs/<main build id>.ips` redirects **only** the 8 PLT entries (320 bytes, zero static
+    mid-hook IPS collisions) and packages a KAC-patched `exefs/main.npdm` (generated from your vanilla `main.npdm` by
+    `tools/npdm_patcher.py`) so `runtime_patcher.nro` installs mid-function hooks lazily at runtime via on-demand
+    64 KiB dual-mapped RW+RX trampoline pools and a lock-free chunked slot directory (no 128/1024 cap). Uses the
+    exact same unified `exefs/subsdk9` and plugin `.nro` files.
   Atmosphere loads `subsdk9` from the add-on's exefs; Eden started from a loose exefs folder does not layer new exefs
   files, so deploy also copies `subsdk9` next to the game's `main` (`FEFW_GAME_EXEFS`). No rtld patch.
 - **Static loader (fallback):** `--loader static` installs `subsdk9` into the game's `exefs/`.

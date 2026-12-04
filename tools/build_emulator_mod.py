@@ -77,12 +77,18 @@ MODULE_NAME = "subsdk9"
 #                         exefs changes, no rtld patch)
 #              "static" = subsdk9 NSO in the game exefs (fallback)
 LOADER = "nro"
+# Mid-hook mode (NRO loader):
+#   "static"  = legacy IPS mid-hook stubs in main's .text tail (no main.npdm needed; <= 128 hooks)
+#   "dynamic" = Route B runtime dynamic code patching via patched exefs/main.npdm (PLT-only IPS; on-demand multi-pool)
+HOOK_MODE = "static"
+NPDM_PATH = None                # optional explicit path to vanilla main.npdm (defaults to GAME_EXEFS/main.npdm)
 NRO_ROMFS_DIR = "fefw"          # <pkg>/romfs/fefw/<NRO_BASENAME>.nro + .nrr
 
 sys.path.insert(0, TOOLS_DIR)
 import nso_tool
 import nro_bootstrap  # noqa: E402
 import game_profile  # noqa: E402
+import npdm_patcher  # noqa: E402
 
 LLVM_BIN_CANDIDATES = [r"C:\Program Files\LLVM\bin", "/usr/bin", "/usr/local/bin"]
 
@@ -268,6 +274,14 @@ def common_flags(clang: str, zlib: str):
     ]
 
 
+def _mode_suffix() -> str:
+    return "_dyn" if (LOADER == "nro" and HOOK_MODE == "dynamic") else ""
+
+
+def _gen_dir() -> str:
+    return os.path.join(BUILD_DIR, "gen" + _mode_suffix())
+
+
 def compile_all(clang: str, jobs: int):
     cxx, c, asm, zlib = collect_sources()
     flags, sys_inc = common_flags(clang, zlib)
@@ -277,12 +291,16 @@ def compile_all(clang: str, jobs: int):
         "-DFEFW_FOUNDATION_NO_STD_FILESYSTEM=1", "-Wno-unused-command-line-argument",
         "-isystem", os.path.join(SYSROOT, "cxxcfg"),
         "-isystem", os.path.join(THIRD_PARTY, "llvm-project", "libcxx", "include"),
-    ] + sys_inc + ["-I", os.path.join(FOUNDATION_DIR, "include"), "-I", os.path.join(NX_DIR, "src"), "-I", os.path.join(BUILD_DIR, "gen")]
+    ] + sys_inc + ["-I", os.path.join(FOUNDATION_DIR, "include"), "-I", os.path.join(NX_DIR, "src"), "-I", _gen_dir()]
     if LOADER == "nro":
-        cxx_flags += ["-DFEFW_NX_NRO=1"]
-        flags = flags + ["-DFEFW_NX_NRO=1"]
+        dyn_flag = f"-DFEFW_HOOK_MODE_DYNAMIC={1 if HOOK_MODE == 'dynamic' else 0}"
+        cxx_flags += ["-DFEFW_NX_NRO=1", dyn_flag]
+        flags = flags + ["-DFEFW_NX_NRO=1", dyn_flag]
+    else:
+        cxx_flags += ["-DFEFW_HOOK_MODE_DYNAMIC=0"]
+        flags = flags + ["-DFEFW_HOOK_MODE_DYNAMIC=0"]
     c_flags = flags + ["-std=c11", "-w"] + sys_inc
-    obj_dir = OBJ_DIR if LOADER == "static" else OBJ_DIR + "_nro"
+    obj_dir = OBJ_DIR if LOADER == "static" else OBJ_DIR + "_nro" + _mode_suffix()
     os.makedirs(obj_dir, exist_ok=True)
     tasks = []
     for src in cxx:
@@ -322,18 +340,19 @@ def compile_all(clang: str, jobs: int):
 
 
 def link(lld: str, objs, out_elf: str):
-    vscript = os.path.join(BUILD_DIR, "exports.map")
+    suf = _mode_suffix()
+    vscript = os.path.join(BUILD_DIR, f"exports{suf}.map")
     if LOADER == "nro":
-        # every entry point the main bootstrap looks up by name (PLT redirects + mid-function hooks)
-        exports = ([exp for _imp, exp in nro_bootstrap.PLT_HOOKS] +
-                   nro_bootstrap.mid_hook_exports(PROFILE["mid_hooks"]) + ["fefw_nx_module_init"])
+        # every entry point the main bootstrap looks up by name (PLT redirects + static mid-function hooks)
+        mid_exps = nro_bootstrap.mid_hook_exports(PROFILE["mid_hooks"]) if HOOK_MODE == "static" else []
+        exports = [exp for _imp, exp in nro_bootstrap.PLT_HOOKS] + mid_exps + ["fefw_nx_module_init"]
     else:
         exports = ["_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm",
                    "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE",
                    "_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fefw_nx_module_init"]
     with open(vscript, "w", encoding="utf-8") as f:
         f.write("{\n  global:\n" + "".join(f"    {e};\n" for e in exports) + "  local: *;\n};\n")
-    rsp = os.path.join(BUILD_DIR, "link.rsp")
+    rsp = os.path.join(BUILD_DIR, f"link{suf}.rsp")
     with open(rsp, "w", encoding="utf-8") as f:
         f.write("\n".join('"' + o.replace("\\", "/") + '"' for o in objs))
     cmd = [lld, "-shared", "--gc-sections", "-T", os.path.join(NX_DIR, "link.ld"),
@@ -431,13 +450,14 @@ GEN_DIR = os.path.join(BUILD_DIR, "gen")
 
 
 def generate_headers():
-    """Writes build/nx/gen/fefw_sdk_offsets.h and fefw_game_offsets.h from the game profile."""
+    """Writes build/nx/gen[_dyn]/fefw_sdk_offsets.h and fefw_game_offsets.h from the game profile."""
     sdk = PROFILE["sdk"]
     missing = [n for n in SDK_FS_SYMBOLS if n not in sdk["syms"]]
     if missing:
         raise SystemExit(f"[!] game profile lacks sdk symbols: {missing}")
-    os.makedirs(GEN_DIR, exist_ok=True)
-    with open(os.path.join(GEN_DIR, "fefw_sdk_offsets.h"), "w", encoding="utf-8") as f:
+    gdir = _gen_dir()
+    os.makedirs(gdir, exist_ok=True)
+    with open(os.path.join(gdir, "fefw_sdk_offsets.h"), "w", encoding="utf-8") as f:
         f.write("// Generated from the game profile. Do not edit.\n#pragma once\n")
         f.write(f"#define FEFW_SDK_MOD0_OFFSET 0x{sdk['mod0']:x}u\n")
         f.write("struct FefwSdkSym { const char* name; unsigned long long offset; };\n")
@@ -445,13 +465,16 @@ def generate_headers():
         for n in SDK_FS_SYMBOLS:
             f.write(f'    {{"{n}", 0x{sdk["syms"][n]:x}ull}},\n')
         f.write("};\n")
-    with open(os.path.join(GEN_DIR, "fefw_game_offsets.h"), "w", encoding="utf-8") as f:
+    with open(os.path.join(gdir, "fefw_game_offsets.h"), "w", encoding="utf-8") as f:
         f.write("// Generated from the game profile. Do not edit.\n#pragma once\n")
+        f.write(f"#define FEFW_MAIN_TEXT_SIZE 0x{PROFILE['main']['text_size']:x}ull\n")
         for k, v in sorted(PROFILE["game"].items()):
             f.write(f"#define FEFW_GAME_{k} 0x{v:x}ull\n")
         names = "".join(f'"{name}", ' for name, _va, _insn in PROFILE["mid_hooks"])
+        sites = "".join(f'{{"{name}", 0x{va:x}ull, 0x{insn:x}u}}, ' for name, va, insn in PROFILE["mid_hooks"])
         f.write(f"#define FEFW_MAX_MID_HOOKS {nro_bootstrap.MAX_MID_HOOKS}\n")
         f.write(f'#define FEFW_MID_HOOK_NAMES {names}""\n')
+        f.write(f"#define FEFW_MID_HOOK_SITES {sites}\n")
 
 
 def load_profile(args):
@@ -494,13 +517,21 @@ def save_recorded_profile():
         print(f"[+] game profile saved: {out}\n    (one line for CI: python tools/game_profile.py encode <that file>)")
 
 
+def resolve_vanilla_npdm() -> str:
+    cand = NPDM_PATH or (os.path.join(GAME_EXEFS, "main.npdm") if GAME_EXEFS else "")
+    if cand and os.path.isfile(cand):
+        return cand
+    raise SystemExit("[!] --hook-mode dynamic requires vanilla main.npdm: pass --npdm <path> or --game-exefs <dir>")
+
+
 def build_foundation(jobs: int):
+    src_npdm = resolve_vanilla_npdm() if (LOADER == "nro" and HOOK_MODE == "dynamic") else None
     clang = find_tool("clang")
     lld = find_tool("ld.lld")
     ensure_sysroot()
     generate_headers()
     objs = compile_all(clang, jobs)
-    out_elf = os.path.join(BUILD_DIR, (MODULE_NAME if LOADER == "static" else NRO_BASENAME) + ".elf")
+    out_elf = os.path.join(BUILD_DIR, (MODULE_NAME if LOADER == "static" else NRO_BASENAME + _mode_suffix()) + ".elf")
     link(lld, objs, out_elf)
     validate_imports(out_elf)
     pkg = os.path.join(RELEASE_DIR, FOUNDATION_PKG)
@@ -512,17 +543,30 @@ def build_foundation(jobs: int):
         nso_tool.cmd_elf2nro(argparse.Namespace(elf=out_elf, out=nro))
         nso_tool.cmd_mknrr(argparse.Namespace(out=os.path.join(dst, NRO_BASENAME + ".nrr"), nro=[nro],
                                               program_id=TITLE_ID, format=1))
-        build_id, ips, _records, boot_nso = nro_bootstrap.build(NX_DIR, os.path.join(BUILD_DIR, "boot"), PROFILE,
-                                                     find_tool("clang"), find_tool("ld.lld"))
+        build_id, ips, _records, boot_nso = nro_bootstrap.build(
+            NX_DIR, os.path.join(BUILD_DIR, "boot" + _mode_suffix()), PROFILE,
+            find_tool("clang"), find_tool("ld.lld"), hook_mode=HOOK_MODE,
+        )
         os.makedirs(os.path.join(pkg, "exefs"), exist_ok=True)
         with open(os.path.join(pkg, "exefs", build_id + ".ips"), "wb") as f:
             f.write(ips)
         shutil.copy2(boot_nso, os.path.join(pkg, "exefs", MODULE_NAME))
+        if src_npdm:
+            dst_npdm = os.path.join(pkg, "exefs", "main.npdm")
+            patched = npdm_patcher.patch_npdm_file(src_npdm, dst_npdm)
+            print(f"[+] patched exefs/main.npdm ({len(patched)} bytes; KAC code-patch SVCs enabled)")
         with open(os.path.join(pkg, "README.txt"), "w", encoding="utf-8") as f:
-            f.write(f"FEFW RuntimePatcher {VERSION} (NRO loader)\n"
-                    "exefs/<main build id>.ips redirects main's nn::fs PLT entries and hook sites to the bootstrap in\n"
-                    "exefs/subsdk9, which loads romfs/fefw/runtime_patcher.nro through nn::ro. No rtld patch required.\n"
-                    "Required by every FEFW class mod; enable it in the emulator's add-on list.\n")
+            if HOOK_MODE == "dynamic":
+                f.write(f"FEFW RuntimePatcher {VERSION} (NRO loader, dynamic hook mode)\n"
+                        "exefs/<main build id>.ips redirects only main's 8 nn::fs / nn::hid PLT entries to the\n"
+                        "unified bootstrap in exefs/subsdk9. exefs/main.npdm enables runtime code-patching SVCs so\n"
+                        "romfs/fefw/runtime_patcher.nro installs mid-function hooks lazily at runtime with no 128-slot\n"
+                        "IPS cave limit. Required by every FEFW mod; enable it in the emulator's add-on list.\n")
+            else:
+                f.write(f"FEFW RuntimePatcher {VERSION} (NRO loader, static IPS hook mode)\n"
+                        "exefs/<main build id>.ips redirects main's nn::fs PLT entries and hook sites to the bootstrap in\n"
+                        "exefs/subsdk9, which loads romfs/fefw/runtime_patcher.nro through nn::ro. No rtld/npdm patch required.\n"
+                        "Required by every FEFW class mod; enable it in the emulator's add-on list.\n")
         return nro
     out_nso = os.path.join(pkg, "exefs", MODULE_NAME)
     nso_tool.cmd_elf2nso(argparse.Namespace(elf=out_elf, out=out_nso))
@@ -828,6 +872,18 @@ def check_main_ips_overlap(load_dir: str):
             print(f"    [=] no overlap with main IPS of '{mod}'")
 
 
+def check_main_npdm_overlap(load_dir: str):
+    ours = os.path.join(load_dir, FOUNDATION_PKG, "exefs", "main.npdm")
+    if not os.path.isfile(ours):
+        return
+    for other in sorted(glob.glob(os.path.join(load_dir, "*", "exefs", "main.npdm"))):
+        if os.path.normcase(os.path.abspath(other)) == os.path.normcase(os.path.abspath(ours)):
+            continue
+        mod = os.path.basename(os.path.dirname(os.path.dirname(other)))
+        print(f"    [!] '{mod}' also ships exefs/main.npdm — emulators do NOT merge main.npdm; "
+              f"disable it or merge KAC SVC bits so dynamic hooks stay active")
+
+
 LOADER_MARKER = ".fefw_loader"  # in each emulator load/<title>/: which loader mode was deployed last
 
 
@@ -897,6 +953,7 @@ def deploy(packages):
             note_loader_switch(load)
         if LOADER != "static":
             check_main_ips_overlap(load)
+            check_main_npdm_overlap(load)
 
 
 PROBE_PKG = "FEFW_NRO_Probe"
@@ -951,6 +1008,11 @@ def main():
     ap.add_argument("--loader", choices=["nro", "static"], default="nro",
                     help="nro (default): runtime_patcher.nro via nn::ro + main bootstrap IPS; "
                          "static: subsdk9 in game exefs (fallback)")
+    ap.add_argument("--hook-mode", choices=["static", "dynamic"], default="static",
+                    help="static (default): legacy IPS mid-hooks (no main.npdm needed, <= 128 hooks); "
+                         "dynamic: Route B runtime code patching via patched exefs/main.npdm (PLT-only IPS, on-demand multi-pool)")
+    ap.add_argument("--npdm", help="path to vanilla main.npdm for --hook-mode dynamic (default: <game-exefs>/main.npdm)")
+    ap.add_argument("--foundation-pkg", help="override foundation package folder name (default: FEFW_RuntimePatcher)")
     ap.add_argument("--mods-dir", action="append", help="mod source folder (repeatable; default ./mods)")
     ap.add_argument("--out-dir", help="root for release/emulator_ready/ (default: this repo)")
     ap.add_argument("--hooks", help="game hooks file used with --game-exefs (default: $FEFW_GAME_HOOKS)")
@@ -961,11 +1023,18 @@ def main():
     ap.add_argument("--clean", action="store_true", help="remove build/nx before building")
     ap.add_argument("-j", "--jobs", type=int, default=os.cpu_count() or 4)
     args = ap.parse_args()
-    global GAME_EXEFS, LOADER, MODS_DIRS, RELEASE_DIR, TITLE_ID, _ARGS
+    global GAME_EXEFS, LOADER, HOOK_MODE, NPDM_PATH, FOUNDATION_PKG, MODS_DIRS, RELEASE_DIR, TITLE_ID, _ARGS
     _ARGS = args
     if args.mods_dir:
         MODS_DIRS = [os.path.abspath(d) for d in args.mods_dir]
     LOADER = "static" if args.target == "probe" else args.loader  # the NRO probe runs inside static subsdk9
+    HOOK_MODE = args.hook_mode
+    if LOADER == "static" and HOOK_MODE == "dynamic":
+        raise SystemExit("[!] --hook-mode dynamic is only supported with --loader nro")
+    if args.npdm:
+        NPDM_PATH = os.path.abspath(args.npdm)
+    if args.foundation_pkg:
+        FOUNDATION_PKG = args.foundation_pkg
     if args.game_exefs:
         GAME_EXEFS = os.path.abspath(args.game_exefs)
     if args.target in ("all", "foundation", "probe") or args.deploy:

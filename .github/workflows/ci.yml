@@ -36,5 +36,7 @@ jobs:
         run: |
           python tools/build_emulator_mod.py --help > /dev/null
           python tools/nso_tool.py --help > /dev/null
+          python tools/npdm_patcher.py --help > /dev/null
+          python tests/test_npdm_patcher.py
       - name: VERSION is semver
         run: grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' VERSION

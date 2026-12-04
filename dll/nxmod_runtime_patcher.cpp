@@ -13,6 +13,7 @@
 #include <cstring>
 #include <deque>
 #include <map>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -298,39 +299,37 @@ void merge_sites(const FefwHostSite* sites, int count) {
     }
 }
 
-constexpr int kMaxMidHooks = 256;
 struct MidSiteSlot {
     uint64_t va = 0;
     int entry = 0;
     fefw_foundation::OrderedMidHookList list;
 };
-MidSiteSlot g_mid_sites[kMaxMidHooks];
-int g_mid_site_count = 0;
+// Heap-allocated per-site slots: pointers remain stable across vector growth (no artificial site cap).
+std::vector<std::unique_ptr<MidSiteSlot>> g_mid_sites;
 
 // call_guest keeps the caller's x30, so a game call a hook makes can reach the same hook again.
 // Skip a hook site that is already running on this thread to prevent infinite recursion.
-thread_local bool t_mid_busy[kMaxMidHooks];
+thread_local std::vector<const MidSiteSlot*> t_active_mid_sites;
 
 int mid_trampoline(NxCtx* c, uint64_t, void* user) {
     auto* slot = static_cast<MidSiteSlot*>(user);
-    bool& busy = t_mid_busy[slot - g_mid_sites];
-    if (busy) return 0;
-    busy = true;
-    CtxScope scope(c);
-    slot->list.dispatch(NxModRegs(c));
-    busy = false;
+    for (const MidSiteSlot* active : t_active_mid_sites) {
+        if (active == slot) return 0;
+    }
+    t_active_mid_sites.push_back(slot);
+    {
+        CtxScope scope(c);
+        slot->list.dispatch(NxModRegs(c));
+    }
+    t_active_mid_sites.pop_back();
     return 0;  // the instruction at the site runs as usual
 }
 
 MidSiteSlot* find_or_create_mid_site(const StoredSite& s, const char* name) {
-    for (int i = 0; i < g_mid_site_count; ++i) {
-        if (g_mid_sites[i].va == s.va && g_mid_sites[i].entry == s.entry) {
-            return &g_mid_sites[i];
+    for (const auto& up : g_mid_sites) {
+        if (up->va == s.va && up->entry == s.entry) {
+            return up.get();
         }
-    }
-    if (g_mid_site_count >= kMaxMidHooks) {
-        logf(1, "mid hook site limit (%d) reached; '%s' was not registered", kMaxMidHooks, name);
-        return nullptr;
     }
     uint64_t addr = g_main + s.va;
     if (!g_host_nx->is_function(addr)) {
@@ -338,14 +337,15 @@ MidSiteSlot* find_or_create_mid_site(const StoredSite& s, const char* name) {
              static_cast<unsigned long long>(addr));
         return nullptr;
     }
-    MidSiteSlot* slot = &g_mid_sites[g_mid_site_count];
-    slot->va = s.va;
-    slot->entry = s.entry;
-    slot->list.clear();
+    auto up = std::make_unique<MidSiteSlot>();
+    up->va = s.va;
+    up->entry = s.entry;
+    up->list.clear();
+    MidSiteSlot* slot = up.get();
     uint32_t id = s.entry ? g_host_nx->hook_entry(addr, &mid_trampoline, slot)
                           : g_host_nx->hook_mid(addr, &mid_trampoline, slot);
     if (!id) return nullptr;
-    ++g_mid_site_count;
+    g_mid_sites.push_back(std::move(up));
     return slot;
 }
 
@@ -364,6 +364,30 @@ int api_register_mid_hook_ordered(const char* name, int32_t order, FefwMidHookFn
         }
     }
     return placed;
+}
+
+int api_register_mid_hook_at(uintptr_t main_rel_va, uint32_t expected_insn, int32_t order, FefwMidHookFn fn,
+                             void* user) {
+    if (!fn || !g_host_nx) return 0;
+    if (expected_insn != 0) {
+        uint64_t addr = g_main + static_cast<uint64_t>(main_rel_va);
+        if (!g_host_nx->is_mapped(addr, 4) || *reinterpret_cast<const uint32_t*>(addr) != expected_insn) {
+            return 0;
+        }
+    }
+    int placed = 0;
+    for (const auto& s : g_sites) {
+        if (s.va != static_cast<uint64_t>(main_rel_va)) continue;
+        MidSiteSlot* slot = find_or_create_mid_site(s, s.name.c_str());
+        if (!slot) continue;
+        if (slot->list.insert(order, fn, user)) {
+            ++placed;
+        } else {
+            logf(1, "mid hook callback limit (%d) reached on 0x%llx",
+                 fefw_foundation::OrderedMidHookList::kMaxCallbacks, static_cast<unsigned long long>(main_rel_va));
+        }
+    }
+    return placed > 0 ? 1 : 0;
 }
 
 int api_register_mid_hook(const char* name, FefwMidHookFn fn, void* user) {
@@ -770,6 +794,7 @@ NXMOD_EXPORT const FefwApi* fefw_nxmod_host_attach(const NxModApi* nx_api, const
         g_fefw_api.host_realloc = &api_host_realloc;
         g_fefw_api.menu_is_open = &api_menu_is_open;
         g_fefw_api.register_mid_hook_ordered = &api_register_mid_hook_ordered;
+        g_fefw_api.register_mid_hook_at = &api_register_mid_hook_at;
 
         g_host_initialized = true;
     }

@@ -6,6 +6,7 @@
 #include <string>
 #include <vector>
 
+#include "fefw_foundation/dynpatch_arm64.h"
 #include "fefw_foundation/game_table.h"
 #include "fefw_foundation/msbt_patcher.h"
 #include "fefw_foundation/plugin_host_core.h"
@@ -1401,6 +1402,139 @@ static void test_ordered_mid_hook_list() {
     }
 }
 
+static void test_dynpatch_arm64() {
+    using namespace fefw_foundation::dynpatch;
+
+    // 1. PC-relative instruction classifier (all 6 classes + ARMv8.8 BC.cond)
+    CHECK(is_pc_relative_insn(0x14000010u));   // b +0x40
+    CHECK(is_pc_relative_insn(0x94000010u));   // bl +0x40
+    CHECK(is_pc_relative_insn(0x54000040u));   // b.eq +8
+    CHECK(is_pc_relative_insn(0x54000050u));   // bc.eq +8 (bit 4 set)
+    CHECK(is_pc_relative_insn(0xB4000040u));   // cbz x0, +8
+    CHECK(is_pc_relative_insn(0x35000040u));   // cbnz w0, +8
+    CHECK(is_pc_relative_insn(0x36000040u));   // tbz w0, #0, +8
+    CHECK(is_pc_relative_insn(0xB7000040u));   // tbnz x0, #32, +8
+    CHECK(is_pc_relative_insn(0x10000020u));   // adr x0, +4
+    CHECK(is_pc_relative_insn(0x90000020u));   // adrp x0, +0x1000
+    CHECK(is_pc_relative_insn(0x58000040u));   // ldr x0, literal
+    CHECK(is_pc_relative_insn(0x18000040u));   // ldr w0, literal
+    CHECK(is_pc_relative_insn(0x98000040u));   // ldrsw x0, literal
+    CHECK(is_pc_relative_insn(0xD8000040u));   // prfm literal
+
+    // 2. Exclusive load/store classifier (reject LL/SC, allow LDAR/STLR/CAS/ordinary)
+    CHECK(is_exclusive_mem_insn(0xC85F7C01u));  // ldxr x1, [x0]
+    CHECK(is_exclusive_mem_insn(0xC85FFC01u));  // ldaxr x1, [x0]
+    CHECK(is_exclusive_mem_insn(0xC8027C01u));  // stxr w2, x1, [x0]
+    CHECK(is_exclusive_mem_insn(0xC802FC01u));  // stlxr w2, x1, [x0]
+    CHECK(is_exclusive_mem_insn(0xC87F0801u));  // ldxp x1, x2, [x0]
+    CHECK(is_exclusive_mem_insn(0xC8238801u));  // stlxp w3, x1, x2, [x0]
+    CHECK(is_exclusive_mem_insn(0x885F7C01u));  // ldxr w1, [x0]
+    CHECK(!is_exclusive_mem_insn(0xC8DFFC01u)); // ldar x1, [x0] (bit 23 == 1)
+    CHECK(!is_exclusive_mem_insn(0xC89FFC01u)); // stlr x1, [x0] (bit 23 == 1)
+    CHECK(!is_exclusive_mem_insn(0xC8A27C01u)); // cas x2, x1, [x0] (bit 23 == 1)
+
+    // 3. Safe relocatable instructions
+    CHECK(!is_unsafe_displaced_insn(0xD503201Fu));  // nop
+    CHECK(!is_unsafe_displaced_insn(0xA9BF7BFDu));  // stp x29, x30, [sp, #-0x10]!
+    CHECK(!is_unsafe_displaced_insn(0xF9400000u));  // ldr x0, [x0]
+    CHECK(!is_unsafe_displaced_insn(0x910003FDu));  // mov x29, sp
+    CHECK(is_unsafe_displaced_insn(0x00000000u));   // zero / UDF
+
+    // 4. encode_b boundary tests (+-128 MiB)
+    uint32_t insn = 0;
+    CHECK(encode_b(0x100000000ull, 0x100000004ull, false, &insn) && insn == 0x14000001u);
+    CHECK(encode_b(0x100000000ull, 0x100000004ull, true, &insn) && insn == 0x94000001u);
+    CHECK(encode_b(0x100000000ull, 0x100000000ull + 0x07FFFFFCull, false, &insn) && insn == 0x15FFFFFFu);
+    CHECK(encode_b(0x100000000ull, 0x100000000ull - 0x08000000ull, false, &insn) && insn == 0x16000000u);
+    CHECK(!encode_b(0x100000000ull, 0x100000000ull + 0x08000000ull, false, &insn));  // +128 MiB out of range
+    CHECK(!encode_b(0x100000000ull, 0x100000000ull - 0x08000004ull, false, &insn));  // < -128 MiB out of range
+    CHECK(!encode_b(0x100000002ull, 0x100000004ull, false, &insn));                  // unaligned src
+    CHECK(!encode_b(0x100000000ull, 0x100000006ull, false, &insn));                  // unaligned dst
+
+    // 5. Shared dyn_common_tramp verification (pool 0 base_slot=0 and multi-pool base_slot=kMaxPhysicalStubs)
+    std::vector<uint8_t> pool(kPoolSize, 0);
+    const uint64_t rx_base = 0x7102000000ull;
+    const uint64_t disp_fn = 0x7109876540ull;
+    auto rd32 = [&](size_t off) {
+        uint32_t w = 0;
+        std::memcpy(&w, pool.data() + off, 4);
+        return w;
+    };
+    auto rd64 = [&](size_t off) {
+        uint64_t v = 0;
+        std::memcpy(&v, pool.data() + off, 8);
+        return v;
+    };
+
+    const uint32_t test_base_slots[] = {0u, static_cast<uint32_t>(kMaxPhysicalStubs), 0x123456u};
+    for (uint32_t base_slot : test_base_slots) {
+        size_t tramp_sz = emit_dyn_common_tramp(pool.data(), rx_base, disp_fn, base_slot);
+        CHECK(tramp_sz == 0x160u && tramp_sz <= kStubsOffset);
+
+        // Frame alloc (`sub sp, sp, #0x310`), GPR save, NZCV save, Q0..Q31 save
+        CHECK(rd32(0x00) == 0xD10C43FFu);        // sub sp, sp, #0x310
+        CHECK(rd32(0x04) == 0xA90007E0u);        // stp x0, x1, [sp, #0x00]
+        CHECK(rd32(0x4C) == 0xD53B4210u);        // mrs x16, nzcv
+        CHECK(rd32(0x50) == 0xF90083F0u);        // str x16, [sp, #0x100]
+        CHECK(rd32(0x54) == 0xAD0887E0u);        // stp q0, q1, [sp, #0x110]
+        CHECK(rd32(0x90) == 0xAD17FFE0u + 30u);  // stp q30, q31, [sp, #0x2f0]
+
+        // Slot calc & call: `adr x0, stubs_base+8`, `ldr w1, base_slot`, `add x0, x0, x1`, `add x1, sp, #0`, `ldr x16, fn`, `blr x16`
+        uint32_t adr_w = rd32(0x94);
+        CHECK((adr_w & 0x9F00001Fu) == 0x10000000u);  // adr x0, ...
+        int32_t adr_imm = static_cast<int32_t>((((adr_w >> 5) & 0x7FFFFu) << 2) | ((adr_w >> 29) & 3u));
+        if (adr_imm & (1 << 20)) adr_imm -= (1 << 21);
+        CHECK(0x94 + adr_imm == static_cast<int32_t>(kStubsOffset + 8));
+
+        uint32_t ldr_base = rd32(0xA4);
+        CHECK((ldr_base & 0xFF00001Fu) == 0x18000001u);  // ldr w1, literal_base_slot
+        int32_t base_delta = static_cast<int32_t>((ldr_base >> 5) & 0x7FFFFu) << 2;
+        if (base_delta & (1 << 20)) base_delta -= (1 << 21);
+        size_t base_lit_off = static_cast<size_t>(0xA4 + base_delta);
+        CHECK((base_lit_off & 3u) == 0u && rd32(base_lit_off) == base_slot);
+        CHECK(rd32(0xA8) == 0x8B010000u);  // add x0, x0, x1
+        CHECK(rd32(0xAC) == 0x910003E1u);  // add x1, sp, #0 (NEVER orr x1, xzr, x31!)
+
+        uint32_t ldr_lit = rd32(0xB0);
+        CHECK((ldr_lit & 0xFF00001Fu) == 0x58000010u);  // ldr x16, literal_dispatch_fn
+        int32_t lit_delta = static_cast<int32_t>((ldr_lit >> 5) & 0x7FFFFu) << 2;
+        if (lit_delta & (1 << 20)) lit_delta -= (1 << 21);
+        size_t lit_off = static_cast<size_t>(0xB0 + lit_delta);
+        CHECK((lit_off & 7u) == 0u && lit_off + 8 == tramp_sz);
+        CHECK(rd64(lit_off) == disp_fn);
+        CHECK(rd32(0xB4) == 0xD63F0200u);  // blr x16
+
+        // Epilogue: `msr nzcv, x16`, `add sp, sp, #0x310`, `ret`
+        CHECK(rd32(0xFC) == 0xD51B4210u);   // msr nzcv, x16
+        CHECK(rd32(0x148) == 0x910C43FFu);  // add sp, sp, #0x310
+        CHECK(rd32(0x14C) == 0xD65F03C0u);  // ret
+    }
+
+    // 6. Per-site dynamic stubs across local slot 0, 1, 3 (crosses 64B cache line 0x23C..0x24F), and last stub of pool
+    const uint64_t main_base = 0x7100000000ull;
+    const uint32_t test_slots[] = {0u, 1u, 3u, static_cast<uint32_t>(kMaxPhysicalStubs - 1u)};
+    for (uint32_t s : test_slots) {
+        size_t off = kStubsOffset + static_cast<size_t>(s) * kStubStride;
+        uint64_t stub_rx = rx_base + off;
+        uint64_t resume = main_base + 0x10000ull + static_cast<uint64_t>(s) * 8ull + 4ull;
+        CHECK(emit_dyn_site_stub(pool.data() + off, stub_rx, rx_base, 0xF9400F29u, resume));
+        CHECK(rd32(off + 0x00) == 0xF81F0FFEu);  // str x30, [sp, #-0x10]!
+        uint32_t want_bl = 0, want_b = 0;
+        CHECK(encode_b(stub_rx + 0x04, rx_base, true, &want_bl) && rd32(off + 0x04) == want_bl);
+        CHECK(rd32(off + 0x08) == 0xF84107FEu);  // ldr x30, [sp], #0x10
+        CHECK(rd32(off + 0x0C) == 0xF9400F29u);  // displaced insn
+        CHECK(encode_b(stub_rx + 0x10, resume, false, &want_b) && rd32(off + 0x10) == want_b);
+    }
+    // Reject unsafe displaced instruction in emit_dyn_site_stub
+    CHECK(!emit_dyn_site_stub(pool.data() + kStubsOffset, rx_base + kStubsOffset, rx_base, 0x14000004u,
+                              main_base + 0x10004ull));
+    CHECK(!emit_dyn_site_stub(pool.data() + kStubsOffset, rx_base + kStubsOffset, rx_base, 0xC85F7C01u,
+                              main_base + 0x10004ull));
+
+    // Verify FefwApi::register_mid_hook_at sits after register_mid_hook_ordered (ABI append-only invariant)
+    CHECK(offsetof(FefwApi, register_mid_hook_at) > offsetof(FefwApi, register_mid_hook_ordered));
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -1424,6 +1558,7 @@ int main() {
     test_ready_registry();
     test_menu_host_live_rows_and_api_layout();
     test_ordered_mid_hook_list();
+    test_dynpatch_arm64();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

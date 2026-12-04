@@ -33,7 +33,7 @@ def _hex(v):
     return int(v, 0) if isinstance(v, str) else int(v)
 
 
-MAX_MID_HOOKS = 128  # number of fefw_mid_<k> entry points in the runtime
+MAX_STATIC_MID_HOOKS = 128   # static IPS mode: number of fefw_mid_<k> entry points in the runtime
 
 
 def load_hooks(path):
@@ -41,8 +41,8 @@ def load_hooks(path):
         h = json.load(f)
     names = [e["name"] for e in h.get("mid_hooks", [])]
     bad = [n for n in names if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n)]
-    if bad or len(names) > MAX_MID_HOOKS:
-        raise SystemExit(f"[!] {path}: mid hook names must be identifiers and at most {MAX_MID_HOOKS} hooks: {bad}")
+    if bad:
+        raise SystemExit(f"[!] {path}: mid hook names must be identifiers: {bad}")
     return {
         "title_id": h.get("title_id"),
         "mid_hooks": [[e["name"], _hex(e["va"]), _hex(e["insn"])] for e in h.get("mid_hooks", [])],
