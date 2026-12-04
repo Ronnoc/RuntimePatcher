@@ -5,6 +5,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "fefw_foundation/plugin_api.h"
+
 #define FEFW_EXPORT __attribute__((visibility("default")))
 
 // 1 when building the foundation as an NRO (`--loader nro`), 0 for the static subsdk9 module.
@@ -61,5 +63,9 @@ using PluginListFn = bool (*)(const char* dir, void (*on_file)(void* ctx, const 
 void load_plugins(const char* mount, PluginReadFn read_file, PluginListFn list_dir);
 // Records the game's text language from a RomFS path like "/Msg/USen/Job.msbt.zst" (no-op for other paths).
 void note_game_file(const char* vpath);
+
+// Read-only VFS helpers for plugins (nx_fs_hook.cpp): read/list under the active RomFS mount via real nn::fs.
+int vfs_list_dir(const char* vdir, FefwVfsDirFn cb, void* user);
+int vfs_read_file(const char* vpath, void* buf, size_t cap, size_t* out_size);
 
 }  // namespace fefw_nx

@@ -50,7 +50,10 @@ constexpr int kOpenRead = 1, kOpenWrite = 2 | 4;  // Write | AllowAppend
 fefw_foundation::SettingsStore g_store;
 bool g_loaded = false;
 bool g_dirty = false;
-int g_failures = 0;  // write attempts that failed; gives up after a few (no log spam every frame)
+bool g_was_mounted = false;
+int g_failures = 0;  // write attempts that failed while mounted; reset on next mount window
+
+fefw_foundation::BlobStore g_blobs;  // each slot tracks its own loaded/dirty/failures independently
 
 struct NoAutoAbort {  // the sdk's ScopedAutoAbortDisabler has no exported destructor
 #if FEFW_NX_NRO
@@ -102,33 +105,113 @@ bool ensure_loaded() {
     return true;
 }
 
-bool write_file() {
+bool write_ini_file() {
 #if FEFW_NX_NRO
     NoAutoAbort guard;
     static char buf[fefw_foundation::SettingsStore::kMaxIniBytes];
     size_t n = g_store.format_ini(buf, sizeof(buf));
     nn::fs::DirectoryEntryType t{};
     if (nn::fs::GetEntryType(&t, kPath) != 0 && nn::fs::CreateFile(kPath, 0) != 0) {
-        fefw_nx::log("settings: cannot create %s", kPath);
+        if (mount_ready()) fefw_nx::log("settings: cannot create %s", kPath);
         return false;
     }
     nn::fs::FileHandle h{};
     uint32_t r = nn::fs::OpenFile(&h, kPath, kOpenWrite);
     if (r != 0) {
-        fefw_nx::log("settings: cannot open %s for writing (0x%x)", kPath, r);
+        if (mount_ready()) fefw_nx::log("settings: cannot open %s for writing (0x%x)", kPath, r);
         return false;
     }
     nn::fs::WriteOption opt{1};
     r = nn::fs::SetFileSize(h, static_cast<int64_t>(n));
     if (r == 0 && n) r = nn::fs::WriteFile(h, 0, buf, n, opt);
     nn::fs::CloseFile(h);
-    if (r == 0) r = nn::fs::Commit(kMount);
     if (r != 0) {
-        fefw_nx::log("settings: writing %s failed (0x%x)", kPath, r);
+        if (mount_ready()) fefw_nx::log("settings: writing %s failed (0x%x)", kPath, r);
         return false;
     }
     return true;
 #else
+    return false;
+#endif
+}
+
+bool ensure_blob_loaded(int idx) {
+    auto* s = g_blobs.slot(idx);
+    if (!s) return false;
+    if (s->loaded) return true;
+    if (!mount_ready()) return false;
+#if FEFW_NX_NRO
+    NoAutoAbort guard;
+    if (s->dirty) {
+        if (!mount_ready()) return false;
+        g_blobs.mark_loaded(idx, nullptr, 0);
+        return true;
+    }
+    char path[64];
+    snprintf(path, sizeof(path), "%s:/%s", kMount, s->name);
+    nn::fs::DirectoryEntryType t{};
+    uint32_t er = nn::fs::GetEntryType(&t, path);
+    if (er != 0 && !mount_ready()) return false;  // unmounted under us: retry later
+    if (er != 0) {
+        g_blobs.mark_loaded(idx, nullptr, 0);
+        return true;  // no file yet -> empty 0-byte blob
+    }
+    nn::fs::FileHandle h{};
+    if (nn::fs::OpenFile(&h, path, kOpenRead) != 0) {
+        if (!mount_ready()) return false;
+        g_blobs.mark_loaded(idx, nullptr, 0);
+        return true;
+    }
+    int64_t size = 0;
+    size_t got = 0;
+    bool read_ok = true;
+    if (nn::fs::GetFileSize(&size, h) != 0) {
+        read_ok = false;
+    } else if (size > 0) {
+        if (static_cast<size_t>(size) > s->max_bytes) size = static_cast<int64_t>(s->max_bytes);
+        if (nn::fs::ReadFile(&got, h, 0, s->data, static_cast<size_t>(size)) != 0) {
+            got = 0;
+            read_ok = false;
+        }
+    }
+    nn::fs::CloseFile(h);
+    if (!read_ok && !mount_ready()) return false;
+    s->size = got;
+    s->loaded = true;
+    fefw_nx::log("blob: %zu byte(s) from %s", s->size, path);
+#else
+    g_blobs.mark_loaded(idx, nullptr, 0);
+#endif
+    return true;
+}
+
+bool write_blob_file(const fefw_foundation::BlobStore::Slot& s) {
+#if FEFW_NX_NRO
+    NoAutoAbort guard;
+    char path[64];
+    snprintf(path, sizeof(path), "%s:/%s", kMount, s.name);
+    nn::fs::DirectoryEntryType t{};
+    if (nn::fs::GetEntryType(&t, path) != 0 && nn::fs::CreateFile(path, 0) != 0) {
+        if (mount_ready()) fefw_nx::log("blob: cannot create %s", path);
+        return false;
+    }
+    nn::fs::FileHandle h{};
+    uint32_t r = nn::fs::OpenFile(&h, path, kOpenWrite);
+    if (r != 0) {
+        if (mount_ready()) fefw_nx::log("blob: cannot open %s for writing (0x%x)", path, r);
+        return false;
+    }
+    nn::fs::WriteOption opt{1};
+    r = nn::fs::SetFileSize(h, static_cast<int64_t>(s.size));
+    if (r == 0 && s.size > 0) r = nn::fs::WriteFile(h, 0, s.data, s.size, opt);
+    nn::fs::CloseFile(h);
+    if (r != 0) {
+        if (mount_ready()) fefw_nx::log("blob: writing %s failed (0x%x)", path, r);
+        return false;
+    }
+    return true;
+#else
+    (void)s;
     return false;
 #endif
 }
@@ -151,13 +234,108 @@ int fefw_nx::settings_set(const char* key, const char* value) {
     return 0;
 }
 
-void fefw_nx::settings_flush() {
-    // retried each frame until the game has its save mounted again
-    if (!g_dirty || g_failures >= 3 || !ensure_loaded() || !mount_ready()) return;
-    if (write_file()) {
-        g_dirty = false;
-        g_failures = 0;
-    } else {
-        ++g_failures;
+int fefw_nx::blob_register(const char* name, size_t max_bytes) {
+    int ok = g_blobs.register_blob(name, max_bytes);
+    if (ok) {
+        int idx = g_blobs.find_index(name);
+        if (idx >= 0) ensure_blob_loaded(idx);
     }
+    return ok;
+}
+
+int fefw_nx::blob_read(const char* name, void* buf, size_t cap, size_t* out_size) {
+    int idx = g_blobs.find_index(name);
+    if (idx < 0) return -1;
+    ensure_blob_loaded(idx);
+    return g_blobs.read_blob(name, buf, cap, out_size);
+}
+
+int fefw_nx::blob_write(const char* name, const void* data, size_t size) {
+    if (g_blobs.write_blob(name, data, size) != 0) return -1;
+    settings_flush();
+    return 0;
+}
+
+void fefw_nx::settings_flush() {
+    // Retried each frame until the game has its save mounted again.
+    if (!mount_ready()) {
+        g_was_mounted = false;
+        return;
+    }
+    // Each fresh mount window gets a clean retry budget so transient read-only/closing windows
+    // never permanently lock out pending settings or blob writes.
+    if (!g_was_mounted) {
+        g_was_mounted = true;
+        g_failures = 0;
+        for (int i = 0; i < g_blobs.count(); ++i) {
+            if (auto* s = g_blobs.slot(i)) s->failures = 0;
+        }
+    }
+
+    bool need_commit = false;
+    bool ini_written = false;
+    bool blob_written[fefw_foundation::BlobStore::kMaxBlobs] = {};
+
+    if (g_dirty && g_failures < 3 && ensure_loaded() && mount_ready()) {
+        if (write_ini_file()) {
+            g_dirty = false;
+            g_failures = 0;
+            ini_written = true;
+            need_commit = true;
+        } else if (mount_ready()) {
+            ++g_failures;
+        } else {
+            g_was_mounted = false;
+        }
+    }
+
+    int nblobs = g_blobs.count();
+    for (int i = 0; i < nblobs; ++i) {
+        auto* s = g_blobs.slot(i);
+        if (!s) continue;
+        if (!s->loaded) ensure_blob_loaded(i);
+        if (s->loaded && s->dirty && s->failures < 3 && mount_ready()) {
+            if (write_blob_file(*s)) {
+                s->dirty = false;
+                s->failures = 0;
+                blob_written[i] = true;
+                need_commit = true;
+            } else if (mount_ready()) {
+                ++s->failures;
+            } else {
+                g_was_mounted = false;
+            }
+        }
+    }
+
+#if FEFW_NX_NRO
+    if (need_commit) {
+        NoAutoAbort guard;
+        uint32_t r = nn::fs::Commit(kMount);
+        if (r != 0) {
+            bool still_mounted = mount_ready();
+            if (still_mounted) {
+                fefw_nx::log("settings: Commit(\"%s\") failed (0x%x)", kMount, r);
+            } else {
+                g_was_mounted = false;
+            }
+            if (ini_written) {
+                g_dirty = true;
+                if (still_mounted) ++g_failures;
+            }
+            for (int i = 0; i < nblobs; ++i) {
+                if (blob_written[i]) {
+                    if (auto* s = g_blobs.slot(i)) {
+                        s->dirty = true;
+                        if (still_mounted) ++s->failures;
+                    }
+                }
+            }
+        }
+    }
+#else
+    (void)need_commit;
+    (void)ini_written;
+    (void)blob_written;
+#endif
 }

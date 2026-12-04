@@ -18,10 +18,12 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include <algorithm>
 #include <map>
 #include <string>
 #include <vector>
 
+#include "fefw_foundation/plugin_host_core.h"
 #include "fefw_foundation/vfs_overlay.h"
 #include "nx_runtime.h"
 #include "fefw_sdk_offsets.h"
@@ -56,6 +58,8 @@ uint32_t OpenDirectory(DirectoryHandle*, const char*, int);
 uint32_t GetDirectoryEntryCount(int64_t*, DirectoryHandle);
 uint32_t ReadDirectory(int64_t*, DirectoryEntry*, DirectoryHandle, int64_t);
 void CloseDirectory(DirectoryHandle);
+bool IsMounted(const char*);
+void SetEnabledAutoAbort(bool);
 #endif
 }  // namespace fs
 }  // namespace nn
@@ -538,11 +542,85 @@ bool is_target_cstr(const char* mount_ptr, size_t mount_len, const char* vpath_p
     return false;
 }
 
+struct NoAutoAbort {
+#if FEFW_NX_NRO
+    NoAutoAbort() { nn::fs::SetEnabledAutoAbort(false); }
+    ~NoAutoAbort() { nn::fs::SetEnabledAutoAbort(true); }
+#endif
+};
+
+bool overlay_mount_ready() {
+    if (!g_overlay_mount || g_overlay_mount->empty()) return false;
+#if FEFW_NX_NRO
+    return nn::fs::IsMounted(g_overlay_mount->c_str());
+#else
+    return true;
+#endif
+}
+
 }  // namespace
 
 uintptr_t fefw_nx::resolve_sdk_symbol(const char* name) {
     uintptr_t p = fefw_nx::lookup_symbol_in_other_modules(own_base(), name);
     return p ? p : static_sdk_symbol(name);
+}
+
+int fefw_nx::vfs_list_dir(const char* vdir, FefwVfsDirFn cb, void* user) {
+    if (!cb || !fefw_foundation::validate_vfs_path(vdir)) return 0;
+    if (!ensure_real() || !overlay_mount_ready()) return 0;
+    std::string rel(vdir);
+    while (rel.size() > 1 && rel.back() == '/') rel.pop_back();
+    std::string full = *g_overlay_mount + ":" + rel;
+    std::vector<fefw_foundation::HostDirEntry> entries;
+    bool ok = false;
+    {
+        NoAutoAbort guard;
+        if (overlay_mount_ready()) {
+            ok = real_list_dir(full, entries);
+        }
+    }
+    if (!ok) return 0;
+    std::sort(entries.begin(), entries.end(),
+              [](const fefw_foundation::HostDirEntry& a, const fefw_foundation::HostDirEntry& b) {
+                  return a.name < b.name;
+              });
+    for (const auto& e : entries) {
+        cb(e.name.c_str(), e.is_dir ? 1 : 0, user);
+    }
+    return 1;
+}
+
+int fefw_nx::vfs_read_file(const char* vpath, void* buf, size_t cap, size_t* out_size) {
+    if (!fefw_foundation::validate_vfs_path(vpath)) return 0;
+    if (!ensure_real() || !overlay_mount_ready()) return 0;
+    std::string full = *g_overlay_mount + ":" + vpath;
+    NoAutoAbort guard;
+    if (!overlay_mount_ready()) return 0;
+    FileHandle h{};
+    if (g_real.OpenFile(&h, full.c_str(), kOpenModeRead) != kResultSuccess) return 0;
+    int64_t fsize = 0;
+    if (g_real.GetFileSize(&fsize, h) != kResultSuccess || fsize < 0) {
+        g_real.CloseFile(h);
+        return 0;
+    }
+    size_t sz = static_cast<size_t>(fsize);
+    if (out_size) *out_size = sz;
+    if (!buf) {
+        g_real.CloseFile(h);
+        return 1;
+    }
+    if (cap < sz) {
+        g_real.CloseFile(h);
+        return 0;
+    }
+    if (sz == 0) {
+        g_real.CloseFile(h);
+        return 1;
+    }
+    size_t got = 0;
+    bool ok = (g_real.ReadFileEx(&got, h, 0, buf, sz) == kResultSuccess && got == sz);
+    g_real.CloseFile(h);
+    return ok ? 1 : 0;
 }
 
 // ------------------------------------------------------------------------------------------------

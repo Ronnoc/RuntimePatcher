@@ -233,6 +233,12 @@ def _enc_ldr_u64(rn, rt, imm):
     return 0xF9400000 | (((imm >> 3) & 0xFFF) << 10) | (rn << 5) | rt
 
 
+def _enc_str_u64(rn, rt, imm):
+    if (imm & 7) or not 0 <= imm < 32768:
+        raise SystemExit(f"[!] str_u64 invalid offset 0x{imm:x}")
+    return 0xF9000000 | (((imm >> 3) & 0xFFF) << 10) | (rn << 5) | rt
+
+
 def _enc_add_imm(rn, rd, imm12):
     if not 0 <= imm12 < 4096:
         raise SystemExit(f"[!] add_imm invalid offset 0x{imm12:x}")
@@ -290,28 +296,49 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents"):
         emit(_enc_add_imm(16, 16, got_va & 0xFFF))
         emit(_enc_br(17))
 
-    # 2. Shared mid-hook trampoline: jumps to subsdk9::fefw_boot_mid_common via slot[1], or no-ops if 0.
+    # 2. Shared mid-hook trampoline: computes hook index k from return address x30 (stubs are fixed 20B stride),
+    #    forwards to subsdk9::fefw_boot_mid_common via slot[1], propagates any ctx[30] modification, or no-ops if 0.
     mid_tramp_va = cave_va + len(cave) * 4
-    emit(_enc_adrp(mid_tramp_va + 0x00, slot_va, 1))
-    emit(_enc_ldr_u64(1, 1, (slot_va + 8) & 0xFFF))
-    emit(_enc_cbz(1, mid_tramp_va + 0x08, mid_tramp_va + 0x10))
-    emit(_enc_br(1))
-    emit(0xA94007E0)  # ldp x0, x1, [sp, #0x00]
-    emit(0xD65F03C0)  # ret
+    mid_tramp_insns = 22
+    stubs_base = mid_tramp_va + mid_tramp_insns * 4
+    fallback_va = mid_tramp_va + 20 * 4
+    emit(0xA9B007E0)                                       # +0x00: stp  x0, x1, [sp, #-0x100]!
+    emit(_enc_ldr_u64(31, 1, 0x100))                       # +0x04: ldr  x1, [sp, #0x100]      ; orig x30 saved by stub
+    emit(_enc_str_u64(31, 1, 0xF0))                        # +0x08: str  x1, [sp, #0xf0]       ; ctx[30] = orig x30
+    emit(_enc_adr(mid_tramp_va + 0x0C, stubs_base + 8, 0)) # +0x0C: adr  x0, stubs_base + 8    ; &stub[0] + 8
+    emit(0xCB0003C0)                                       # +0x10: sub  x0, x30, x0           ; k * 20
+    emit(_enc_movz_x(1, 20))                               # +0x14: mov  x1, #20
+    emit(0x9AC10800)                                       # +0x18: udiv x0, x0, x1            ; k
+    emit(_enc_add_imm(0, 0, len(PLT_HOOKS)))               # +0x1C: add  x0, x0, #PLT_COUNT    ; hook index
+    emit(_enc_adrp(mid_tramp_va + 0x20, slot_va, 1))       # +0x20: adrp x1, slot_va
+    emit(_enc_ldr_u64(1, 1, (slot_va + 8) & 0xFFF))        # +0x24: ldr  x1, [x1, #(slot_va+8)&0xfff]
+    emit(_enc_cbz(1, mid_tramp_va + 0x28, fallback_va))    # +0x28: cbz  x1, fallback_va
+    emit(_enc_str_u64(31, 30, 0x108))                      # +0x2C: str  x30, [sp, #0x108]     ; save stub return addr
+    emit(0xD63F0020)                                       # +0x30: blr  x1                    ; fefw_boot_mid_common
+    emit(_enc_ldr_u64(31, 30, 0xF0))                       # +0x34: ldr  x30, [sp, #0xf0]      ; final ctx[30]
+    emit(_enc_str_u64(31, 30, 0x100))                      # +0x38: str  x30, [sp, #0x100]     ; for stub's post-ldr
+    emit(_enc_ldr_u64(31, 30, 0x108))                      # +0x3C: ldr  x30, [sp, #0x108]     ; reload stub return addr
+    emit(0x910403FF)                                       # +0x40: add  sp, sp, #0x100        ; release ctx frame
+    emit(0xD65F03C0)                                       # +0x44: ret                        ; -> stub + 8
+    emit(0xD503201F)                                       # +0x48: nop                        ; align pad
+    emit(0xD503201F)                                       # +0x4C: nop                        ; align pad
+    assert cave_va + len(cave) * 4 == fallback_va
+    emit(0xA8D007E0)                                       # +0x50: ldp  x0, x1, [sp], #0x100  ; subsdk9-absent fallback
+    emit(0xD65F03C0)                                       # +0x54: ret                        ; -> stub + 8
+    assert cave_va + len(cave) * 4 == stubs_base
 
-    # 3. Per-site mid-hook stubs: save x0/x1/x30, call shared trampoline, run displaced insn, resume at va+4.
+    # 3. Compact 20-byte per-site mid-hook stubs (5 insns each): save x30, call shared trampoline, restore x30,
+    #    run displaced insn with original sp & x0..x30, resume at va+4.
     mid_stub_vas = []
     for k, (_name, va, insn) in enumerate(mid_hooks):
         stub_va = cave_va + len(cave) * 4
+        assert stub_va == stubs_base + k * 20
         mid_stub_vas.append(stub_va)
-        emit(0xA9B007E0)  # stp x0, x1, [sp, #-0x100]!
-        emit(0xF9007BFE)  # str x30, [sp, #0xf0]
-        emit(_enc_movz_x(0, len(PLT_HOOKS) + k))
-        emit(_enc_b(stub_va + 0x0C, mid_tramp_va, link=True))
-        emit(0xF9407BFE)  # ldr x30, [sp, #0xf0]
-        emit(0x910403FF)  # add sp, sp, #0x100
-        emit(insn)
-        emit(_enc_b(stub_va + 0x1C, va + 4))
+        emit(0xF81F0FFE)                                   # +0x00: str  x30, [sp, #-0x10]!
+        emit(_enc_b(stub_va + 0x04, mid_tramp_va, link=True))  # +0x04: bl mid_tramp_va
+        emit(0xF84107FE)                                   # +0x08: ldr  x30, [sp], #0x10
+        emit(insn)                                         # +0x0C: <displaced insn>
+        emit(_enc_b(stub_va + 0x10, va + 4))               # +0x10: b    va + 4
 
     cave_bytes = struct.pack(f"<{len(cave)}I", *cave)
     if cave_va + len(cave_bytes) > cave_end:
@@ -335,8 +362,8 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents"):
         f.write(f'#define FEFW_NRO_PATH "{mount}:/fefw/runtime_patcher.nro"\n')
         f.write(f'#define FEFW_NRR_PATH "{mount}:/fefw/runtime_patcher.nrr"\n')
         # Mid hook names ("fefw_mid_<k>", mid_hook_exports) are built by boot.c's hook_name(), not stored per hook.
-        if len(mid_hooks) > 100:
-            raise SystemExit("[!] hook_name() spells at most two digits: 100 mid hooks max")
+        if len(mid_hooks) > MAX_MID_HOOKS:
+            raise SystemExit(f"[!] too many mid hooks ({len(mid_hooks)} > {MAX_MID_HOOKS})")
         f.write(f"#define FEFW_PLT_HOOK_COUNT {len(PLT_HOOKS)}ul\n#define FEFW_MID_HOOK_COUNT {len(mid_hooks)}ul\n")
         f.write("#define FEFW_HOOK_NAME_CASES \\\n")
         f.write("".join(f'    case {i}: return "{exp}"; \\\n' for i, (_, exp) in enumerate(PLT_HOOKS)) + "\n")

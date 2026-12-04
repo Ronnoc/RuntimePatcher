@@ -548,7 +548,11 @@ def discover_mods():
     return mods
 
 
-def package_name(mod_id: str) -> str:
+def package_name(mod_id: str, manifest=None) -> str:
+    if isinstance(manifest, dict):
+        override = manifest.get("package_name")
+        if isinstance(override, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_\-]{0,63}", override):
+            return override
     return "FEFW_" + "_".join(w.capitalize() for w in re.split(r"[_\-\s]+", mod_id) if w) + "_Mod"
 
 
@@ -556,28 +560,66 @@ PLUGIN_ROMFS_DIR = "fefw/plugins"   # <pkg>/romfs/fefw/plugins/<name>.nro + .nrr
 
 
 def build_plugin(m, pkg):
-    """Builds a mod's code plugin (manifest "plugin": {"name", "sources"}) into an NRO + NRR."""
+    """Builds a mod's code plugin (manifest "plugin": {"name", "sources", ...}) into an NRO + NRR."""
     spec = m["plugin"]
     name = spec["name"]
     clang = find_tool("clang")
     lld = find_tool("ld.lld")
     out_dir = os.path.join(BUILD_DIR, "plugins", name)
     os.makedirs(out_dir, exist_ok=True)
+    mod_dir = m["_mod_dir"]
+    use_sysroot = bool(spec.get("use_sysroot", False))
+    if use_sysroot:
+        ensure_sysroot()
     base = ["--target=aarch64-none-elf", "-march=armv8-a", "-mcpu=cortex-a57", "-fPIC", "-O2", "-g0",
             "-ffunction-sections", "-fdata-sections", "-fvisibility=hidden", "-fno-stack-protector",
             "-fno-unwind-tables", "-fno-asynchronous-unwind-tables", "-ffreestanding", "-nostdinc",
-            "-DFEFW_NX_NRO=1", "-isystem", clang_resource_include(clang),
-            "-I", os.path.join(FOUNDATION_DIR, "include")]
-    cxx = ["-std=c++20", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics", "-nostdinc++"]
-    objs = []
-    for src in [os.path.join(m["_mod_dir"], s) for s in spec["sources"]] + [os.path.join(NX_DIR, "crt0.S")]:
-        obj = os.path.join(out_dir, re.sub(r"[\\/:. ]+", "_", os.path.basename(src)) + ".o")
-        fl = base + (cxx if src.endswith(".cpp") else [])
+            "-Wno-unused-command-line-argument", "-DFEFW_NX_NRO=1"]
+    for d in spec.get("defines", []):
+        base.append("-D" + str(d))
+    base += ["-isystem", clang_resource_include(clang)]
+    if use_sysroot:
+        base += ["-isystem", os.path.join(SYSROOT, "include")]
+    base += ["-I", os.path.join(FOUNDATION_DIR, "include")]
+    for inc in spec.get("include_dirs", []):
+        base += ["-I", os.path.join(mod_dir, inc)]
+    c_flags = ["-std=c11"]
+    cxx_flags = ["-std=c++20", "-fno-exceptions", "-fno-rtti", "-fno-threadsafe-statics", "-nostdinc++"]
+
+    rel_sources = list(spec.get("sources", [])) + list(spec.get("nx_sources", []))
+    src_entries = [(os.path.join(mod_dir, s), s) for s in rel_sources] + [(os.path.join(NX_DIR, "crt0.S"), "__crt0.S")]
+
+    def _compile_one(entry):
+        src, rel_key = entry
+        norm_rel = re.sub(r"[\\/:. ]+", "_", rel_key.lstrip("\\/"))
+        obj = os.path.join(out_dir, norm_rel + ".o")
+        ext = os.path.splitext(src)[1]
+        if ext in (".cpp", ".cc", ".cxx"):
+            fl = base + cxx_flags
+        elif ext == ".c":
+            fl = base + c_flags
+        else:  # .S / .s assembly
+            fl = base
         p = subprocess.run([clang] + fl + ["-c", src, "-o", obj], capture_output=True, text=True,
                            encoding="utf-8", errors="replace")
         if p.returncode != 0:
-            raise SystemExit(f"[!] plugin {name}: compile failed ({os.path.basename(src)}):\n{p.stderr[:6000]}")
-        objs.append(obj)
+            return obj, f"[!] plugin {name}: compile failed ({rel_key}):\n{p.stderr[:6000]}"
+        return obj, None
+
+    objs = []
+    if len(src_entries) <= 2:
+        for entry in src_entries:
+            obj, err = _compile_one(entry)
+            if err:
+                raise SystemExit(err)
+            objs.append(obj)
+    else:
+        workers = max(1, min(len(src_entries), os.cpu_count() or 4))
+        with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as ex:
+            for obj, err in ex.map(_compile_one, src_entries):
+                if err:
+                    raise SystemExit(err)
+                objs.append(obj)
     vscript = os.path.join(out_dir, "exports.map")
     with open(vscript, "w", encoding="utf-8") as f:
         f.write("{ global: fefw_plugin_main; local: *; };\n")
@@ -715,7 +757,7 @@ def _copy_main_worktree_ignored_romfs(mod_dir, pkg_romfs):
 def build_mods():
     built = []
     for m in discover_mods():
-        pkg_name = package_name(m["id"])
+        pkg_name = package_name(m["id"], m)
         pkg = os.path.join(RELEASE_DIR, pkg_name)
         if os.path.isdir(pkg):
             shutil.rmtree(pkg)

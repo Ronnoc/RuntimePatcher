@@ -52,6 +52,8 @@ constexpr uint32_t kSigMenuResumeInsn = FEFW_GAME_MENU_RESUME_INSN;
 uintptr_t g_main = 0;
 fefw_foundation::MenuHost g_menu_host;
 fefw_foundation::ServiceRegistry g_services;
+fefw_foundation::ReadyRegistry g_ready;
+volatile int g_plugins_loaded = 0;
 
 volatile int g_reg_lock = 0;
 void lock(volatile int* l) {
@@ -173,6 +175,18 @@ void menu_refresh(void* item) { g_menu_host.refresh(item); }
 int menu_set_step(void* item, FefwMenuStepFn fn) { return fefw_foundation::MenuHost::set_step(item, fn); }
 int api_register_service(const char* name, void* ptr) { return g_services.register_service(name, ptr); }
 void* api_get_service(const char* name) { return g_services.get_service(name); }
+int api_register_plugins_ready_callback(int order, FefwReadyFn fn, void* user) {
+    return g_ready.register_callback(order, fn, user);
+}
+void* api_host_realloc(void* ptr, size_t /*old_size*/, size_t new_size) {
+    if (new_size == 0) {
+        if (ptr) free(ptr);
+        return nullptr;
+    }
+    if (!ptr) return malloc(new_size);
+    return realloc(ptr, new_size);
+}
+int api_menu_is_open() { return g_menu_host.live_rows() > 0 ? 1 : 0; }
 
 // ------------------------------------------------------------------------------------------------
 // Mid-function hooks & frame callbacks
@@ -188,35 +202,58 @@ int g_frame_callback_count = 0;
 // Mid-function hook slots: slot k is the k-th `mid_hooks` entry of the game profile, entered through the export
 // fefw_mid_<k>. Names (FEFW_MID_HOOK_NAMES) come from the profile, so no hook site is known to this code.
 constexpr int kMidSlots = FEFW_MAX_MID_HOOKS;
-constexpr int kCallbacksPerSlot = 4;
+constexpr int kMaxActiveThreadsPerSite = 8;
 const char* const kMidHookNames[] = {FEFW_MID_HOOK_NAMES};
 constexpr int kMidHookCount = static_cast<int>(sizeof(kMidHookNames) / sizeof(kMidHookNames[0])) - 1;  // last: ""
 static_assert(kMidHookCount <= kMidSlots, "game profile has more mid hooks than slots");
-struct MidHook {
-    FefwMidHookFn fn;
-    void* user;
-};
-MidHook g_mid_hooks[kMidSlots][kCallbacksPerSlot];
-int g_mid_hook_count[kMidSlots];
+fefw_foundation::OrderedMidHookList g_mid_hooks[kMidSlots];
+volatile uintptr_t g_mid_active_tid[kMidSlots][kMaxActiveThreadsPerSite];
 
-int register_mid_hook(const char* name, FefwMidHookFn fn, void* user) {
+uintptr_t current_thread_id() {
+    uintptr_t tid = 0;
+    asm volatile("mrs %0, tpidrro_el0" : "=r"(tid));
+    return tid;
+}
+
+int register_mid_hook_ordered(const char* name, int32_t order, FefwMidHookFn fn, void* user) {
     if (!name || !fn) return 0;
     int added = 0;
     lock(&g_reg_lock);
     for (int k = 0; k < kMidHookCount; ++k) {
-        int n = g_mid_hook_count[k];
-        if (strcmp(kMidHookNames[k], name) != 0 || n >= kCallbacksPerSlot) continue;
-        g_mid_hooks[k][n] = {fn, user};
-        __atomic_store_n(&g_mid_hook_count[k], n + 1, __ATOMIC_RELEASE);
-        ++added;
+        if (strcmp(kMidHookNames[k], name) != 0) continue;
+        if (g_mid_hooks[k].insert(order, fn, user)) ++added;
     }
     unlock(&g_reg_lock);
     return added > 0;
 }
 
+int register_mid_hook(const char* name, FefwMidHookFn fn, void* user) {
+    return register_mid_hook_ordered(name, 0, fn, user);
+}
+
 void run_mid_hooks(int slot, uint64_t* ctx) {
-    int n = __atomic_load_n(&g_mid_hook_count[slot], __ATOMIC_ACQUIRE);
-    for (int i = 0; i < n; ++i) g_mid_hooks[slot][i].fn(g_mid_hooks[slot][i].user, ctx);
+    if (g_mid_hooks[slot].count() == 0) return;
+    // Per-site same-thread re-entrancy guard (tpidrro_el0): blocks recursive re-entry on the same thread
+    // while allowing distinct worker threads to execute the same hook site concurrently.
+    uintptr_t tid = current_thread_id();
+    int claimed = -1;
+    if (tid != 0) {
+        volatile uintptr_t* tids = g_mid_active_tid[slot];
+        for (int i = 0; i < kMaxActiveThreadsPerSite; ++i) {
+            if (__atomic_load_n(&tids[i], __ATOMIC_RELAXED) == tid) return;
+        }
+        for (int i = 0; i < kMaxActiveThreadsPerSite; ++i) {
+            uintptr_t expected = 0;
+            if (__atomic_compare_exchange_n(&tids[i], &expected, tid, false, __ATOMIC_ACQUIRE, __ATOMIC_RELAXED)) {
+                claimed = i;
+                break;
+            }
+        }
+    }
+    g_mid_hooks[slot].dispatch(ctx);
+    if (claimed >= 0) {
+        __atomic_store_n(&g_mid_active_tid[slot][claimed], 0, __ATOMIC_RELEASE);
+    }
 }
 
 // The System menu service: the profile's "system_menu" hook site, where the menu container is in register
@@ -273,6 +310,9 @@ void frame_tick() {
         __atomic_store_n(&g_last_buttons, btns, __ATOMIC_RELEASE);
         uint32_t f = __atomic_load_n(&g_inject_frames, __ATOMIC_ACQUIRE);
         if (f) __atomic_store_n(&g_inject_frames, f - 1, __ATOMIC_RELEASE);
+        if (__atomic_load_n(&g_plugins_loaded, __ATOMIC_ACQUIRE)) {
+            g_ready.fire_once();
+        }
         int n = __atomic_load_n(&g_frame_callback_count, __ATOMIC_ACQUIRE);
         for (int i = 0; i < n; ++i) g_frame_callbacks[i].fn(g_frame_callbacks[i].user, g_frame);
         g_menu_host.flush_menu_closed();
@@ -346,17 +386,31 @@ void* alloc_pages(size_t size) {
 }
 
 struct ListCtx {
-    char names[16][64];
+    static constexpr int kMaxPlugins = 64;
+    char names[kMaxPlugins][64];
     int count;
 };
 
 void collect_nro(void* ctx, const char* name) {
     auto* c = static_cast<ListCtx*>(ctx);
     size_t n = strlen(name);
-    if (c->count < 16 && n > 4 && n < 60 && strcmp(name + n - 4, ".nro") == 0) {
+    if (c->count < ListCtx::kMaxPlugins && n > 4 && n < 60 && strcmp(name + n - 4, ".nro") == 0) {
         memcpy(c->names[c->count], name, n - 4);
         c->names[c->count][n - 4] = 0;
         ++c->count;
+    }
+}
+
+void sort_plugin_names(ListCtx& list) {
+    for (int i = 1; i < list.count; ++i) {
+        char key[64];
+        memcpy(key, list.names[i], sizeof(key));
+        int j = i - 1;
+        while (j >= 0 && strcmp(list.names[j], key) > 0) {
+            memcpy(list.names[j + 1], list.names[j], sizeof(key));
+            --j;
+        }
+        memcpy(list.names[j + 1], key, sizeof(key));
     }
 }
 
@@ -380,6 +434,7 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     static ListCtx list;  // large: keep off the (game) stack
     list.count = 0;
     if (!list_dir(dir, &collect_nro, &list) || list.count == 0) return;
+    sort_plugin_names(list);
 
     register_mid_hook("system_menu", &on_system_menu, nullptr);
     g_api.version = FEFW_PLUGIN_API_VERSION;
@@ -404,9 +459,19 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     g_api.register_menu_group_provider = &register_menu_group_provider;
     g_api.register_menu_group_provider_ordered = &register_menu_group_provider_ordered;
     g_services.set_lock(&reg_lock, &reg_unlock);
+    g_ready.set_lock(&reg_lock, &reg_unlock);
     g_api.register_menu_subgroup_provider = &register_menu_subgroup_provider;
     g_api.register_service = &api_register_service;
     g_api.get_service = &api_get_service;
+    g_api.vfs_list_dir = &fefw_nx::vfs_list_dir;
+    g_api.vfs_read_file = &fefw_nx::vfs_read_file;
+    g_api.blob_register = &fefw_nx::blob_register;
+    g_api.blob_read = &fefw_nx::blob_read;
+    g_api.blob_write = &fefw_nx::blob_write;
+    g_api.register_plugins_ready_callback = &api_register_plugins_ready_callback;
+    g_api.host_realloc = &api_host_realloc;
+    g_api.menu_is_open = &api_menu_is_open;
+    g_api.register_mid_hook_ordered = &register_mid_hook_ordered;
 
     memcpy(&g_api_v2, &g_api, offsetof(FefwApiV2Compat, get_buttons));
     g_api_v2.version = 2u;
@@ -478,6 +543,7 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
         }
         log("plugin %s: loaded, fefw_plugin_main -> %d", name, rc);
     }
+    __atomic_store_n(&g_plugins_loaded, 1, __ATOMIC_RELEASE);
 }
 
 // ------------------------------------------------------------------------------------------------

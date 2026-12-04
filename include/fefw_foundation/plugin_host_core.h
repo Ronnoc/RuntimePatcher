@@ -241,5 +241,128 @@ private:
     void (*unlock_fn_)() = nullptr;
 };
 
+// ------------------------------------------------------------------------------------------------
+// VFS path validation & BlobStore / ReadyRegistry (platform-independent, unit-tested).
+// ------------------------------------------------------------------------------------------------
+// Returns true iff `path` starts with '/', has length 1..511, and contains no "..", ':', '\\', or control chars.
+bool validate_vfs_path(const char* path);
+
+// Returns true iff `name` has length 1..47, uses only [a-z0-9_.-], is not ".", and contains no "..".
+bool validate_blob_name(const char* name);
+
+// Pre-registered bounded persistent binary blob store (trivial destructor: safe as static global in NX NROs).
+class BlobStore {
+public:
+    static constexpr int kMaxBlobs = 4;
+    static constexpr size_t kNameBufSize = 48;  // max 47 chars + NUL
+    static constexpr size_t kMaxBlobBytes = 65536;
+
+    struct Slot {
+        char name[kNameBufSize];
+        uint8_t* data;
+        size_t max_bytes;
+        size_t size;
+        bool loaded;
+        bool dirty;
+        int failures;
+    };
+
+    // Frees all heap buffers and resets count to 0 (call in tests; global instances stay alive until process exit).
+    void reset();
+
+    int count() const { return count_; }
+    Slot* slot(int idx) { return (idx >= 0 && idx < count_) ? &slots_[idx] : nullptr; }
+    const Slot* slot(int idx) const { return (idx >= 0 && idx < count_) ? &slots_[idx] : nullptr; }
+    int find_index(const char* name) const;
+    Slot* find(const char* name);
+    const Slot* find(const char* name) const;
+
+    // Allocates/registers a blob slot. Returns 1 on success (including already-registered slot with
+    // existing max_bytes >= requested max_bytes), 0 on invalid args, full table, or allocation failure.
+    int register_blob(const char* name, size_t max_bytes);
+
+    // Marks slot `idx` loaded from backing storage. If the slot is already dirty (written in memory before storage
+    // became ready), preserves the in-memory bytes and only marks `loaded = true`. Otherwise copies up to `max_bytes`
+    // from `src` (or sets size = 0 when `src == nullptr || src_size == 0`).
+    void mark_loaded(int idx, const void* src, size_t src_size);
+
+    // Reads a registered blob:
+    //   0 on success (if `buf == nullptr`, writes current size to `*out_size` if non-null; if `buf != nullptr &&
+    //     cap >= size`, copies bytes and writes size to `*out_size`),
+    //   FEFW_SETTINGS_NOT_READY (-2) if registered but not loaded yet,
+    //   -1 on invalid/unregistered name or `buf != nullptr && cap < size` (still writes required size to `*out_size`).
+    int read_blob(const char* name, void* buf, size_t cap, size_t* out_size) const;
+
+    // Updates the in-memory image for a registered blob (`size <= max_bytes`), setting `dirty = true` and
+    // resetting `failures = 0`. Returns 0 on success, -1 on invalid/unregistered name, null data with size > 0,
+    // or size > max_bytes.
+    int write_blob(const char* name, const void* data, size_t size);
+
+private:
+    Slot slots_[kMaxBlobs]{};
+    int count_ = 0;
+};
+
+// One-shot "all plugins loaded" callback registry executed at the start of the first game frame tick.
+class ReadyRegistry {
+public:
+    static constexpr int kMaxReadyCallbacks = 32;
+
+    void set_lock(void (*lock_fn)(), void (*unlock_fn)()) {
+        lock_fn_ = lock_fn;
+        unlock_fn_ = unlock_fn;
+    }
+
+    int register_callback(int order, FefwReadyFn fn, void* user);
+    bool fire_once();
+    bool has_fired() const;
+    int count() const;
+
+private:
+    struct Entry {
+        int order;
+        FefwReadyFn fn;
+        void* user;
+    };
+
+    Entry entries_[kMaxReadyCallbacks]{};
+    volatile int count_ = 0;
+    volatile int fired_ = 0;
+    void (*lock_fn_)() = nullptr;
+    void (*unlock_fn_)() = nullptr;
+};
+
+// Ordered per-site mid-hook callback list (trivial destructor: safe as static global in NX NROs).
+// Callbacks are stored in stable ascending `(order, seq)` order using a double buffer so lock-free
+// dispatch readers never observe partially shifted entries during registration.
+class OrderedMidHookList {
+public:
+    static constexpr int kMaxCallbacks = 32;
+
+    struct Entry {
+        FefwMidHookFn fn;
+        void* user;
+        int32_t order;
+        uint32_t seq;
+    };
+
+    void clear();
+
+    // Inserts `{fn, user, order}` in stable ascending `(order, seq)` order.
+    // Callers must serialize concurrent calls to `insert` (e.g. under a registration lock).
+    // Returns 1 on success, 0 if `fn == nullptr` or full.
+    int insert(int32_t order, FefwMidHookFn fn, void* user);
+
+    int count() const;
+    const Entry* entries() const;
+    void dispatch(uint64_t* ctx) const;
+
+private:
+    Entry bufs_[2][kMaxCallbacks]{};
+    int counts_[2]{};
+    volatile int active_ = 0;
+    uint32_t next_seq_ = 0;
+};
+
 }  // namespace fefw_foundation
 #endif

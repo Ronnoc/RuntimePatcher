@@ -9,8 +9,10 @@
 #include <cstdarg>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -141,6 +143,9 @@ bool g_system_menu_hooked = false;
 FefwApi g_fefw_api{};
 fefw_foundation::MenuHost g_menu_host;
 fefw_foundation::ServiceRegistry g_services;
+fefw_foundation::ReadyRegistry g_ready;
+fefw_foundation::BlobStore g_blobs;
+std::string g_mods_dir;
 std::string g_settings_path;
 std::chrono::steady_clock::time_point g_t0;
 
@@ -158,8 +163,82 @@ void set_settings_path_from_mod_dir(const char* mod_dir) {
     while (!dir.empty() && (dir.back() == '\\' || dir.back() == '/')) dir.pop_back();
     size_t slash = dir.find_last_of("\\/");
     if (slash != std::string::npos) {
-        g_settings_path = dir.substr(0, slash) + "/fefw_settings.ini";
+        g_mods_dir = dir.substr(0, slash);
+        g_settings_path = g_mods_dir + "/fefw_settings.ini";
     }
+}
+
+void pc_ensure_dir(const std::string& dir) {
+#ifdef _WIN32
+    CreateDirectoryW(widen(dir).c_str(), nullptr);
+#else
+    mkdir(dir.c_str(), 0755);
+#endif
+}
+
+FILE* pc_open_file(const std::string& path, const char* mode) {
+#ifdef _WIN32
+    return _wfopen(widen(path).c_str(), widen(mode).c_str());
+#else
+    return std::fopen(path.c_str(), mode);
+#endif
+}
+
+bool pc_atomic_replace(const std::string& tmp, const std::string& dst) {
+#ifdef _WIN32
+    return MoveFileExW(widen(tmp).c_str(), widen(dst).c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+#else
+    return std::rename(tmp.c_str(), dst.c_str()) == 0;
+#endif
+}
+
+// Returns true if `path` exists on disk as a regular file. Sets `*out_ok` to 1 on success, 0 on cap < size or I/O error.
+bool pc_try_read_disk_file(const std::string& path, void* buf, size_t cap, size_t* out_size, int* out_ok) {
+#ifdef _WIN32
+    std::wstring w = widen(path);
+    DWORD attrs = GetFileAttributesW(w.c_str());
+    if (attrs == INVALID_FILE_ATTRIBUTES || (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) return false;
+    FILE* f = _wfopen(w.c_str(), L"rb");
+    if (!f) return false;
+    if (_fseeki64(f, 0, SEEK_END) != 0) {
+        std::fclose(f);
+        *out_ok = 0;
+        return true;
+    }
+    __int64 fsz = _ftelli64(f);
+    if (fsz < 0 || _fseeki64(f, 0, SEEK_SET) != 0) {
+        std::fclose(f);
+        *out_ok = 0;
+        return true;
+    }
+#else
+    struct stat st {};
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) return false;
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    int64_t fsz = static_cast<int64_t>(st.st_size);
+    if (fsz < 0) {
+        std::fclose(f);
+        *out_ok = 0;
+        return true;
+    }
+#endif
+    size_t sz = static_cast<size_t>(fsz);
+    if (out_size) *out_size = sz;
+    if (!buf) {
+        std::fclose(f);
+        *out_ok = 1;
+        return true;
+    }
+    if (cap < sz) {
+        std::fclose(f);
+        *out_ok = 0;
+        return true;
+    }
+    bool ok = (sz == 0) || (std::fread(buf, 1, sz, f) == sz);
+    std::fclose(f);
+    *out_ok = ok ? 1 : 0;
+    return true;
 }
 
 void api_log(const char* fmt, ...) {
@@ -220,51 +299,75 @@ void merge_sites(const FefwHostSite* sites, int count) {
 }
 
 constexpr int kMaxMidHooks = 256;
-struct MidHook {
-    FefwMidHookFn fn;
-    void* user;
+struct MidSiteSlot {
+    uint64_t va = 0;
+    int entry = 0;
+    fefw_foundation::OrderedMidHookList list;
 };
-MidHook g_mid[kMaxMidHooks];
-int g_mid_count = 0;
+MidSiteSlot g_mid_sites[kMaxMidHooks];
+int g_mid_site_count = 0;
 
 // call_guest keeps the caller's x30, so a game call a hook makes can reach the same hook again.
-// Skip a hook that is already running on this thread to prevent infinite recursion.
+// Skip a hook site that is already running on this thread to prevent infinite recursion.
 thread_local bool t_mid_busy[kMaxMidHooks];
 
 int mid_trampoline(NxCtx* c, uint64_t, void* user) {
-    auto* h = static_cast<MidHook*>(user);
-    bool& busy = t_mid_busy[h - g_mid];
+    auto* slot = static_cast<MidSiteSlot*>(user);
+    bool& busy = t_mid_busy[slot - g_mid_sites];
     if (busy) return 0;
     busy = true;
     CtxScope scope(c);
-    h->fn(h->user, NxModRegs(c));
+    slot->list.dispatch(NxModRegs(c));
     busy = false;
     return 0;  // the instruction at the site runs as usual
 }
 
-int api_register_mid_hook(const char* name, FefwMidHookFn fn, void* user) {
-    if (!name || !fn) return 0;
-    if (g_mid_count >= kMaxMidHooks) {
-        logf(1, "mid hook limit (%d) reached; '%s' was not registered", kMaxMidHooks, name);
-        return 0;
+MidSiteSlot* find_or_create_mid_site(const StoredSite& s, const char* name) {
+    for (int i = 0; i < g_mid_site_count; ++i) {
+        if (g_mid_sites[i].va == s.va && g_mid_sites[i].entry == s.entry) {
+            return &g_mid_sites[i];
+        }
     }
-    MidHook* h = &g_mid[g_mid_count];
-    *h = {fn, user};
+    if (g_mid_site_count >= kMaxMidHooks) {
+        logf(1, "mid hook site limit (%d) reached; '%s' was not registered", kMaxMidHooks, name);
+        return nullptr;
+    }
+    uint64_t addr = g_main + s.va;
+    if (!g_host_nx->is_function(addr)) {
+        logf(1, "hook site %s (0x%llx) was not lifted: run Set up with this mod installed", name,
+             static_cast<unsigned long long>(addr));
+        return nullptr;
+    }
+    MidSiteSlot* slot = &g_mid_sites[g_mid_site_count];
+    slot->va = s.va;
+    slot->entry = s.entry;
+    slot->list.clear();
+    uint32_t id = s.entry ? g_host_nx->hook_entry(addr, &mid_trampoline, slot)
+                          : g_host_nx->hook_mid(addr, &mid_trampoline, slot);
+    if (!id) return nullptr;
+    ++g_mid_site_count;
+    return slot;
+}
+
+int api_register_mid_hook_ordered(const char* name, int32_t order, FefwMidHookFn fn, void* user) {
+    if (!name || !fn) return 0;
     int placed = 0;
     for (const auto& s : g_sites) {
         if (s.name != name) continue;
-        uint64_t addr = g_main + s.va;
-        if (!g_host_nx->is_function(addr)) {
-            logf(1, "hook site %s (0x%llx) was not lifted: run Set up with this mod installed", name,
-                 static_cast<unsigned long long>(addr));
-            continue;
+        MidSiteSlot* slot = find_or_create_mid_site(s, name);
+        if (!slot) continue;
+        if (slot->list.insert(order, fn, user)) {
+            ++placed;
+        } else {
+            logf(1, "mid hook callback limit (%d) reached on '%s'",
+                 fefw_foundation::OrderedMidHookList::kMaxCallbacks, name);
         }
-        uint32_t id = s.entry ? g_host_nx->hook_entry(addr, &mid_trampoline, h)
-                              : g_host_nx->hook_mid(addr, &mid_trampoline, h);
-        if (id) ++placed;
     }
-    if (placed) ++g_mid_count;
     return placed;
+}
+
+int api_register_mid_hook(const char* name, FefwMidHookFn fn, void* user) {
+    return api_register_mid_hook_ordered(name, 0, fn, user);
 }
 
 // ---- frame callbacks ------------------------------------------------------------------------------------------------
@@ -278,6 +381,7 @@ int g_frame_cb_count = 0;
 
 void on_frame(NxCtx* c, void*) {
     CtxScope scope(c);
+    g_ready.fire_once();
     auto elapsed_us = std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - g_t0);
     uint64_t frame = static_cast<uint64_t>(elapsed_us.count() * 125 / 1000000) + 1;
     for (int i = 0; i < g_frame_cb_count; ++i) g_frame_cbs[i].fn(g_frame_cbs[i].user, frame);
@@ -296,6 +400,132 @@ int api_register_frame_callback(FefwFrameFn fn, void* user) {
     g_frame_cbs[g_frame_cb_count++] = {fn, user};
     ensure_on_frame();
     return 1;
+}
+
+int api_register_plugins_ready_callback(int order, FefwReadyFn fn, void* user) {
+    int ok = g_ready.register_callback(order, fn, user);
+    if (ok) ensure_on_frame();
+    return ok;
+}
+
+void* api_host_realloc(void* ptr, size_t /*old_size*/, size_t new_size) {
+    if (new_size == 0) {
+        if (ptr) std::free(ptr);
+        return nullptr;
+    }
+    if (!ptr) return std::malloc(new_size);
+    return std::realloc(ptr, new_size);
+}
+
+int api_menu_is_open() { return g_menu_host.live_rows() > 0 ? 1 : 0; }
+
+int api_vfs_list_dir(const char* vdir, FefwVfsDirFn cb, void* user) {
+    if (!cb || !fefw_foundation::validate_vfs_path(vdir)) return 0;
+    std::string rel(vdir);
+    while (!rel.empty() && rel.back() == '/') rel.pop_back();
+    std::map<std::string, int> merged;
+    bool found_any = false;
+    for (const auto& ov : g_overlays) {
+        std::vector<fefw_foundation::HostDirEntry> entries;
+        if (host_list(ov + rel, entries)) {
+            found_any = true;
+            for (const auto& e : entries) {
+                merged[e.name] = e.is_dir ? 1 : 0;  // later overlay has higher priority
+            }
+        }
+    }
+    if (!found_any) return 0;
+    for (const auto& kv : merged) {
+        cb(kv.first.c_str(), kv.second, user);
+    }
+    return 1;
+}
+
+int api_vfs_read_file(const char* vpath, void* buf, size_t cap, size_t* out_size) {
+    if (!fefw_foundation::validate_vfs_path(vpath)) return 0;
+    // Search overlays in reverse (highest priority first), reading directly from disk to support live hot-reload.
+    for (auto it = g_overlays.rbegin(); it != g_overlays.rend(); ++it) {
+        int ok = 0;
+        if (pc_try_read_disk_file(*it + vpath, buf, cap, out_size, &ok)) {
+            return ok;
+        }
+    }
+    // Fallback to base RomFS via NxModApi::read_file.
+    const NxModApi* fs_api = g_api ? g_api : g_host_nx;
+    if (fs_api && fs_api->version >= 3 && fs_api->size >= sizeof(NxModApi) && fs_api->read_file) {
+        const char* rel = vpath + 1;  // strip leading '/'
+        if (!rel[0]) return 0;
+        const int64_t n = fs_api->read_file(rel, nullptr, 0);
+        if (n < 0) return 0;
+        size_t sz = static_cast<size_t>(n);
+        if (out_size) *out_size = sz;
+        if (!buf) return 1;
+        if (cap < sz) return 0;
+        if (sz == 0) return 1;
+        return fs_api->read_file(rel, buf, sz) == n ? 1 : 0;
+    }
+    return 0;
+}
+
+void pc_load_blob_slot(int idx) {
+    auto* s = g_blobs.slot(idx);
+    if (!s || s->loaded) return;
+    if (g_mods_dir.empty()) {
+        g_blobs.mark_loaded(idx, nullptr, 0);
+        return;
+    }
+    std::string path = g_mods_dir + "/fefw_storage/" + s->name;
+    FILE* f = pc_open_file(path, "rb");
+    if (!f) {
+        g_blobs.mark_loaded(idx, nullptr, 0);
+        return;
+    }
+    std::vector<uint8_t> tmp(s->max_bytes);
+    size_t got = std::fread(tmp.data(), 1, tmp.size(), f);
+    std::fclose(f);
+    g_blobs.mark_loaded(idx, tmp.data(), got);
+}
+
+int api_blob_register(const char* name, size_t max_bytes) {
+    int ok = g_blobs.register_blob(name, max_bytes);
+    if (ok) {
+        int idx = g_blobs.find_index(name);
+        if (idx >= 0) pc_load_blob_slot(idx);
+    }
+    return ok;
+}
+
+int api_blob_read(const char* name, void* buf, size_t cap, size_t* out_size) {
+    int idx = g_blobs.find_index(name);
+    if (idx < 0) return -1;
+    pc_load_blob_slot(idx);
+    return g_blobs.read_blob(name, buf, cap, out_size);
+}
+
+int api_blob_write(const char* name, const void* data, size_t size) {
+    if (g_blobs.write_blob(name, data, size) != 0) return -1;
+    auto* s = g_blobs.find(name);
+    if (!s) return -1;
+    s->loaded = true;
+    if (!g_mods_dir.empty()) {
+        std::string dir = g_mods_dir + "/fefw_storage";
+        pc_ensure_dir(dir);
+        std::string dst = dir + "/" + s->name;
+        std::string tmp = dst + ".tmp";
+        FILE* f = pc_open_file(tmp, "wb");
+        if (!f) {
+            logf(1, "blob: cannot write %s", tmp.c_str());
+            return 0;
+        }
+        bool ok = (s->size == 0) || (std::fwrite(s->data, 1, s->size, f) == s->size);
+        std::fclose(f);
+        if (!ok || !pc_atomic_replace(tmp, dst)) {
+            logf(1, "blob: cannot replace %s", dst.c_str());
+        } else {
+            s->dirty = false;
+        }
+    }
+    return 0;
 }
 
 // ---- System menu service (shared MenuHost + make_function vtable thunks) --------------------------------------------
@@ -382,7 +612,7 @@ void* api_get_service(const char* name) { return g_services.get_service(name); }
 void load_settings_file(fefw_foundation::SettingsStore& store) {
     store.clear();
     if (g_settings_path.empty()) return;
-    FILE* f = std::fopen(g_settings_path.c_str(), "rb");
+    FILE* f = pc_open_file(g_settings_path, "rb");
     if (!f) return;
     static char buf[fefw_foundation::SettingsStore::kMaxIniBytes];
     size_t got = std::fread(buf, 1, sizeof(buf), f);
@@ -406,22 +636,16 @@ int api_settings_set(const char* key, const char* value) {
     static char buf[fefw_foundation::SettingsStore::kMaxIniBytes];
     size_t n = store.format_ini(buf, sizeof(buf));
     std::string tmp = g_settings_path + ".tmp";
-    FILE* f = std::fopen(tmp.c_str(), "wb");
+    FILE* f = pc_open_file(tmp, "wb");
     if (!f) {
         logf(1, "settings: cannot write %s", tmp.c_str());
         return 0;
     }
-    if (n) std::fwrite(buf, 1, n, f);
+    bool ok = (n == 0) || (std::fwrite(buf, 1, n, f) == n);
     std::fclose(f);
-#ifdef _WIN32
-    if (!MoveFileExA(tmp.c_str(), g_settings_path.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+    if (!ok || !pc_atomic_replace(tmp, g_settings_path)) {
         logf(1, "settings: cannot replace %s", g_settings_path.c_str());
     }
-#else
-    if (std::rename(tmp.c_str(), g_settings_path.c_str()) != 0) {
-        logf(1, "settings: cannot replace %s", g_settings_path.c_str());
-    }
-#endif
     return 0;
 }
 
@@ -487,6 +711,12 @@ NXMOD_EXPORT const FefwApi* fefw_nxmod_host_attach(const NxModApi* nx_api, const
     if (!g_host_initialized) {
         g_host_nx = nx_api;
         if (!g_api) g_api = nx_api;
+        if (g_overlays.empty() && nx_api->version >= 3 && nx_api->size >= sizeof(NxModApi) && nx_api->mod_count &&
+            nx_api->mod_folder) {
+            for (uint32_t i = 0, n = nx_api->mod_count(); i < n; ++i) {
+                if (const char* f = nx_api->mod_folder(i)) g_overlays.push_back(std::string(f) + "/romfs");
+            }
+        }
         g_main = nx_api->main_base;
         g_system_menu_reg = game_cfg->system_menu_reg;
         g_t0 = std::chrono::steady_clock::now();
@@ -531,6 +761,15 @@ NXMOD_EXPORT const FefwApi* fefw_nxmod_host_attach(const NxModApi* nx_api, const
         g_fefw_api.register_menu_subgroup_provider = &api_register_menu_subgroup_provider;
         g_fefw_api.register_service = &api_register_service;
         g_fefw_api.get_service = &api_get_service;
+        g_fefw_api.vfs_list_dir = &api_vfs_list_dir;
+        g_fefw_api.vfs_read_file = &api_vfs_read_file;
+        g_fefw_api.blob_register = &api_blob_register;
+        g_fefw_api.blob_read = &api_blob_read;
+        g_fefw_api.blob_write = &api_blob_write;
+        g_fefw_api.register_plugins_ready_callback = &api_register_plugins_ready_callback;
+        g_fefw_api.host_realloc = &api_host_realloc;
+        g_fefw_api.menu_is_open = &api_menu_is_open;
+        g_fefw_api.register_mid_hook_ordered = &api_register_mid_hook_ordered;
 
         g_host_initialized = true;
     }

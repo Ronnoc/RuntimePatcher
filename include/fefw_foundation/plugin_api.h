@@ -48,6 +48,8 @@ typedef void (*FefwFrameFn)(void* user, uint64_t frame);     // once per game fr
 typedef void (*FefwMidHookFn)(void* user, uint64_t* ctx);    // ctx[0..30] = x0..x30
 typedef void (*FefwMenuClosedFn)(void* user);
 typedef int (*FefwMenuStepFn)(void* user, void* item, int dir);  // Left (-1) / Right (+1) on a row               // the menu holding plugin rows has closed
+typedef void (*FefwVfsDirFn)(const char* name, int is_dir, void* user);
+typedef void (*FefwReadyFn)(void* user);
 
 typedef struct FefwApi {
     uint32_t version;  // FEFW_PLUGIN_API_VERSION
@@ -153,6 +155,47 @@ typedef struct FefwApi {
     // NULL ptr, duplicate name, or full table). get_service returns the registered pointer, or NULL if absent.
     int (*register_service)(const char* name, void* ptr);
     void* (*get_service)(const char* name);
+
+    // (appended to version 3; check `size`) Read-only VFS directory enumeration under the active overlay.
+    // `vdir` must start with '/' and reject '..', ':', and control characters. Invokes `cb(name, is_dir, user)` in
+    // lexicographical name order. Returns 1 on success (including empty directories), 0 on invalid path or absence.
+    int (*vfs_list_dir)(const char* vdir, FefwVfsDirFn cb, void* user);
+
+    // (appended to version 3; check `size`) Read-only VFS file read under the active overlay.
+    // `vpath` must start with '/' and reject '..', ':', and control characters.
+    // If `buf == NULL`: writes file size to `*out_size` and returns 1 (0 if absent).
+    // If `buf != NULL`: if `cap < file_size`, writes `file_size` to `*out_size` and returns 0; otherwise copies all
+    // bytes, writes `file_size` to `*out_size`, and returns 1.
+    int (*vfs_read_file)(const char* vpath, void* buf, size_t cap, size_t* out_size);
+
+    // (appended to version 3; check `size`) Pre-registered bounded persistent binary blob storage.
+    // `name` allows [a-z0-9_.-], length 1..47, no ".."; `max_bytes` in [1, 65536]; host cap is 4 slots.
+    // blob_register returns 1 on success (including duplicate name with sufficient max_bytes), 0 on failure.
+    // blob_read returns 0 on success (absent file once ready -> *out_size = 0, returns 0; buf != NULL && cap < size ->
+    // writes size to *out_size and returns -1), FEFW_SETTINGS_NOT_READY (-2) if not ready yet, -1 on error.
+    // blob_write updates the in-memory image for size <= max_bytes and schedules/performs persistence; returns 0 or -1.
+    int (*blob_register)(const char* name, size_t max_bytes);
+    int (*blob_read)(const char* name, void* buf, size_t cap, size_t* out_size);
+    int (*blob_write)(const char* name, const void* data, size_t size);
+
+    // (appended to version 3; check `size`) One-shot "all plugins loaded" callback executed on the game thread at the
+    // start of the first game frame tick, before any register_frame_callback. Callbacks run in ascending `order`
+    // (ties keep registration order). Returns 1 on success, 0 on failure.
+    int (*register_plugins_ready_callback)(int order, FefwReadyFn fn, void* user);
+
+    // (appended to version 3; check `size`) Host-managed allocator: new_size == 0 frees `ptr` and returns NULL;
+    // ptr == NULL allocates `new_size` bytes; otherwise resizes `ptr` to `new_size` bytes.
+    void* (*host_realloc)(void* ptr, size_t old_size, size_t new_size);
+
+    // (appended to version 3; check `size`) Returns 1 if any plugin menu row (including System root rows) is currently
+    // open/alive, 0 otherwise.
+    int (*menu_is_open)(void);
+
+    // (appended to version 3; check `size`) As register_mid_hook, with an explicit sort key `order`:
+    // callbacks on the same hook site run in ascending `order` (ties keep registration order).
+    // register_mid_hook uses `order = 0`, so negative values run before default hooks and positive values
+    // run after them. Returns 0 if no hook site matches or the callback table is full.
+    int (*register_mid_hook_ordered)(const char* name, int32_t order, FefwMidHookFn fn, void* user);
 } FefwApi;
 
 #define FEFW_SETTINGS_NOT_READY (-2)

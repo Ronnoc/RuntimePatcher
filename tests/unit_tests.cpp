@@ -1102,6 +1102,305 @@ static void test_bntx_padded_string_table_fallback() {
     CHECK(names.size() == 2 && names[0] == "tex_a" && names[1] == "tex_ok");
 }
 
+static void test_validate_vfs_path() {
+    CHECK(validate_vfs_path("/"));
+    CHECK(validate_vfs_path("/fefw/scripts"));
+    CHECK(validate_vfs_path("/fefw/scripts/my_mod/main.lua"));
+    CHECK(validate_vfs_path("/a.b/c-d_e.txt"));
+    CHECK(validate_vfs_path("/foo/"));
+
+    CHECK(!validate_vfs_path(nullptr));
+    CHECK(!validate_vfs_path(""));
+    CHECK(!validate_vfs_path("fefw/scripts"));
+    CHECK(!validate_vfs_path("save:/foo"));
+    CHECK(!validate_vfs_path("/C:/Windows"));
+    CHECK(!validate_vfs_path("/fefw/../secret"));
+    CHECK(!validate_vfs_path("/a..b"));
+    CHECK(!validate_vfs_path("/fefw\\scripts"));
+    CHECK(!validate_vfs_path("/fefw\nscripts"));
+    CHECK(!validate_vfs_path("/fefw\x01/a"));
+    CHECK(!validate_vfs_path("/fefw\x7f/a"));
+
+    std::string too_long(512, 'a');
+    too_long[0] = '/';
+    CHECK(!validate_vfs_path(too_long.c_str()));
+}
+
+static void test_blob_store() {
+    CHECK(validate_blob_name("plugin_cfg.json"));
+    CHECK(validate_blob_name("a"));
+    CHECK(validate_blob_name("a-b_0.9"));
+    CHECK(validate_blob_name(std::string(47, 'x').c_str()));
+
+    CHECK(!validate_blob_name(nullptr));
+    CHECK(!validate_blob_name(""));
+    CHECK(!validate_blob_name("."));
+    CHECK(!validate_blob_name(".."));
+    CHECK(!validate_blob_name("a..b"));
+    CHECK(!validate_blob_name("Upper.json"));
+    CHECK(!validate_blob_name("dir/file.bin"));
+    CHECK(!validate_blob_name("save:file"));
+    CHECK(!validate_blob_name("has space"));
+    CHECK(!validate_blob_name(std::string(48, 'x').c_str()));
+
+    BlobStore store;
+    CHECK(store.register_blob(nullptr, 16) == 0);
+    CHECK(store.register_blob("bad..name", 16) == 0);
+    CHECK(store.register_blob("slot_a.bin", 0) == 0);
+    CHECK(store.register_blob("slot_a.bin", BlobStore::kMaxBlobBytes + 1) == 0);
+
+    CHECK(store.register_blob("slot_a.bin", 16) == 1);
+    CHECK(store.register_blob("slot_a.bin", 16) == 1);  // same size ok
+    CHECK(store.register_blob("slot_a.bin", 8) == 1);   // smaller request fits existing slot
+    CHECK(store.register_blob("slot_a.bin", 32) == 0);  // larger request rejected
+    CHECK(store.register_blob("slot_b.bin", 8) == 1);
+    CHECK(store.register_blob("slot_c.bin", 16) == 1);
+    CHECK(store.register_blob("slot_d.bin", 16) == 1);
+    CHECK(store.register_blob("slot_e.bin", 16) == 0);  // kMaxBlobs == 4 cap
+    CHECK(store.count() == 4);
+
+    // Unregistered / not ready checks
+    size_t sz = 999;
+    char buf[32]{};
+    CHECK(store.read_blob("missing.bin", buf, sizeof(buf), &sz) == -1);
+    CHECK(store.read_blob("slot_a.bin", buf, sizeof(buf), &sz) == FEFW_SETTINGS_NOT_READY);
+    CHECK(store.read_blob("slot_b.bin", nullptr, 0, &sz) == FEFW_SETTINGS_NOT_READY);
+
+    // Independent per-slot loaded flags: marking slot 0 loaded leaves slot 1 NOT_READY
+    store.mark_loaded(0, nullptr, 0);
+    CHECK(store.read_blob("slot_a.bin", nullptr, 0, &sz) == 0 && sz == 0);
+    CHECK(store.read_blob("slot_a.bin", buf, sizeof(buf), &sz) == 0 && sz == 0);
+    CHECK(store.read_blob("slot_b.bin", buf, sizeof(buf), &sz) == FEFW_SETTINGS_NOT_READY);
+
+    // Load slot 1 with data exceeding max_bytes (8) -> truncated to 8
+    store.mark_loaded(1, "0123456789", 10);
+    CHECK(store.read_blob("slot_b.bin", nullptr, 0, &sz) == 0 && sz == 8);
+    CHECK(store.read_blob("slot_b.bin", buf, 4, &sz) == -1 && sz == 8);  // cap < size reports required size
+    CHECK(store.read_blob("slot_b.bin", buf, 8, &sz) == 0 && sz == 8 && std::memcmp(buf, "01234567", 8) == 0);
+
+    // Write validation + update
+    CHECK(store.write_blob("missing.bin", "hi", 2) == -1);
+    CHECK(store.write_blob("slot_b.bin", "123456789", 9) == -1);  // exceeds max_bytes
+    CHECK(store.write_blob("slot_b.bin", nullptr, 3) == -1);
+    store.slot(1)->failures = 2;
+    CHECK(store.write_blob("slot_b.bin", "abc", 3) == 0);
+    CHECK(store.slot(1)->dirty == true && store.slot(1)->failures == 0);
+    CHECK(store.read_blob("slot_b.bin", buf, sizeof(buf), &sz) == 0 && sz == 3 && std::memcmp(buf, "abc", 3) == 0);
+    CHECK(store.write_blob("slot_b.bin", nullptr, 0) == 0);  // zero-length clear allowed
+    CHECK(store.read_blob("slot_b.bin", buf, sizeof(buf), &sz) == 0 && sz == 0);
+
+    // Write-before-load preservation: dirty in-memory write must survive subsequent mark_loaded
+    CHECK(store.write_blob("slot_c.bin", "fresh", 5) == 0);
+    CHECK(store.slot(2)->dirty == true && store.slot(2)->loaded == false);
+    store.mark_loaded(2, "stale", 5);
+    CHECK(store.slot(2)->loaded == true && store.slot(2)->dirty == true);
+    CHECK(store.read_blob("slot_c.bin", buf, sizeof(buf), &sz) == 0 && sz == 5 && std::memcmp(buf, "fresh", 5) == 0);
+
+    store.reset();
+    CHECK(store.count() == 0);
+}
+
+static void test_ready_registry() {
+    ReadyRegistry reg;
+    CHECK(!reg.has_fired());
+    CHECK(reg.count() == 0);
+    CHECK(reg.register_callback(0, nullptr, nullptr) == 0);
+
+    struct Ctx {
+        std::vector<std::string>* log;
+        const char* tag;
+        ReadyRegistry* reg;
+        int* reentrant_rc;
+    };
+    std::vector<std::string> log;
+    int reentrant_rc = -1;
+    auto cb = [](void* u) {
+        auto* c = static_cast<Ctx*>(u);
+        c->log->push_back(c->tag);
+        if (c->reentrant_rc) {
+            *c->reentrant_rc = c->reg->register_callback(0, [](void*) {}, nullptr);
+        }
+    };
+
+    Ctx c1{&log, "c1", &reg, nullptr};
+    Ctx a1{&log, "a1", &reg, &reentrant_rc};
+    Ctx b1{&log, "b1", &reg, nullptr};
+    Ctx a2{&log, "a2", &reg, nullptr};
+    Ctx b2{&log, "b2", &reg, nullptr};
+
+    CHECK(reg.register_callback(10, cb, &c1) == 1);
+    CHECK(reg.register_callback(-10, cb, &a1) == 1);
+    CHECK(reg.register_callback(0, cb, &b1) == 1);
+    CHECK(reg.register_callback(-10, cb, &a2) == 1);
+    CHECK(reg.register_callback(0, cb, &b2) == 1);
+    CHECK(reg.count() == 5);
+
+    CHECK(reg.fire_once() == true);
+    CHECK(reg.has_fired());
+    CHECK(reentrant_rc == 0);
+    CHECK(log.size() == 5);
+    if (log.size() == 5) {
+        CHECK(log[0] == "a1");
+        CHECK(log[1] == "a2");
+        CHECK(log[2] == "b1");
+        CHECK(log[3] == "b2");
+        CHECK(log[4] == "c1");
+    }
+
+    // Second fire is a no-op; late registrations fail.
+    CHECK(reg.fire_once() == false);
+    CHECK(log.size() == 5);
+    CHECK(reg.register_callback(0, cb, &b1) == 0);
+
+    // Capacity boundary: exactly kMaxReadyCallbacks allowed.
+    ReadyRegistry full;
+    for (int i = 0; i < ReadyRegistry::kMaxReadyCallbacks; ++i) {
+        CHECK(full.register_callback(i, [](void*) {}, nullptr) == 1);
+    }
+    CHECK(full.register_callback(99, [](void*) {}, nullptr) == 0);
+}
+
+static void test_menu_host_live_rows_and_api_layout() {
+    // Verify FefwApi v3 append-only contract
+    CHECK(FEFW_PLUGIN_API_VERSION == 3u);
+    CHECK(offsetof(FefwApi, vfs_list_dir) > offsetof(FefwApi, get_service));
+    CHECK(offsetof(FefwApi, vfs_read_file) > offsetof(FefwApi, vfs_list_dir));
+    CHECK(offsetof(FefwApi, blob_register) > offsetof(FefwApi, vfs_read_file));
+    CHECK(offsetof(FefwApi, blob_read) > offsetof(FefwApi, blob_register));
+    CHECK(offsetof(FefwApi, blob_write) > offsetof(FefwApi, blob_read));
+    CHECK(offsetof(FefwApi, register_plugins_ready_callback) > offsetof(FefwApi, blob_write));
+    CHECK(offsetof(FefwApi, host_realloc) > offsetof(FefwApi, register_plugins_ready_callback));
+    CHECK(offsetof(FefwApi, menu_is_open) > offsetof(FefwApi, host_realloc));
+    CHECK(offsetof(FefwApi, register_mid_hook_ordered) > offsetof(FefwApi, menu_is_open));
+
+    FakeGameEnv env;
+    g_fake_env = &env;
+    env.fake_heap = reinterpret_cast<void*>(0x1234);
+    env.fake_heap_ptr = &env.fake_heap;
+    uintptr_t base = reinterpret_cast<uintptr_t>(env.mem);
+    *reinterpret_cast<void**>(env.mem + 0x200) = env.fake_heap_ptr;
+    uint64_t* fake_vt_prefix = reinterpret_cast<uint64_t*>(env.mem + 0x300);
+    fake_vt_prefix[2] = 0xDEAD0001ull;
+    fake_vt_prefix[3] = 0xDEAD0002ull;
+
+    FefwMenuConfig cfg{};
+    cfg.ui_heap_got = 0x200;
+    cfg.ui_alloc = 0x100;
+    cfg.ui_add_item = 0x110;
+    cfg.ui_submenu = 0x120;
+    cfg.ui_refresh = 0x130;
+    cfg.ui_item_vtable = 0x300;
+    cfg.ui_item_vtable_bytes = 0x248;
+    cfg.vt_text = 0x10;
+    cfg.vt_confirm = 0xC8;
+    cfg.vt_right = 0x138;
+    cfg.vt_left = 0x140;
+
+    MenuPlatform plat{};
+    plat.main_base = base;
+    plat.call_game = &fake_call_game;
+    plat.slot_text = 0xA001;
+    plat.slot_confirm = 0xA002;
+    plat.slot_left = 0xA003;
+    plat.slot_right = 0xA004;
+    plat.slot_dtor[0] = 0xA005;
+    plat.slot_dtor[1] = 0xA006;
+
+    MenuHost host;
+    CHECK(host.init(cfg, plat));
+    CHECK(host.live_rows() == 0);
+
+    static const FefwMenuEntry kRootEntry = {
+        [](void*, void*) -> const char* { return "RootRow"; },
+        [](void*, void*) -> int { return FEFW_MENU_HANDLED; },
+        nullptr,
+    };
+    CHECK(host.register_system_menu_provider(
+              [](void* u, void* m) { static_cast<MenuHost*>(u)->add_entry(m, &kRootEntry); }, &host) == 1);
+
+    void* root_menu = reinterpret_cast<void*>(0x6666);
+    host.on_system_menu(root_menu);
+    CHECK(host.live_rows() == 1);  // menu_is_open() == 1
+    host.handle_dtor(env.added[0].second, 1);
+    CHECK(host.live_rows() == 0);  // menu_is_open() == 0
+
+    for (auto* p : env.allocated) delete p;
+    g_fake_env = nullptr;
+}
+
+static void test_ordered_mid_hook_list() {
+    OrderedMidHookList list;
+    CHECK(list.count() == 0);
+    CHECK(list.insert(0, nullptr, nullptr) == 0);
+    uint64_t ctx[31]{};
+    list.dispatch(ctx);  // empty no-op
+    CHECK(ctx[0] == 0);
+
+    struct HookCtx {
+        std::vector<std::string>* log;
+        const char* tag;
+        uint64_t expected_x0;
+        uint64_t next_x0;
+    };
+    std::vector<std::string> log;
+    auto cb = [](void* u, uint64_t* regs) {
+        auto* c = static_cast<HookCtx*>(u);
+        c->log->push_back(c->tag);
+        CHECK(regs[0] == c->expected_x0);
+        regs[0] = c->next_x0;
+    };
+
+    // Expected execution order: early1 (-100), early2 (-100), def1 (0), def2 (0), late (1000)
+    HookCtx h_late{&log, "late", 4, 5};
+    HookCtx h_def1{&log, "def1", 2, 3};
+    HookCtx h_early1{&log, "early1", 0, 1};
+    HookCtx h_def2{&log, "def2", 3, 4};
+    HookCtx h_early2{&log, "early2", 1, 2};
+
+    CHECK(list.insert(1000, cb, &h_late) == 1);
+    CHECK(list.insert(0, cb, &h_def1) == 1);
+    CHECK(list.insert(-100, cb, &h_early1) == 1);
+    CHECK(list.insert(0, cb, &h_def2) == 1);
+    CHECK(list.insert(-100, cb, &h_early2) == 1);
+    CHECK(list.count() == 5);
+
+    ctx[0] = 0;
+    list.dispatch(ctx);
+    CHECK(ctx[0] == 5);
+    CHECK(log.size() == 5);
+    if (log.size() == 5) {
+        CHECK(log[0] == "early1");
+        CHECK(log[1] == "early2");
+        CHECK(log[2] == "def1");
+        CHECK(log[3] == "def2");
+        CHECK(log[4] == "late");
+    }
+
+    // Verify stored metadata order & seq stability
+    const auto* e = list.entries();
+    CHECK(e[0].order == -100 && e[1].order == -100 && e[0].seq < e[1].seq);
+    CHECK(e[2].order == 0 && e[3].order == 0 && e[2].seq < e[3].seq);
+    CHECK(e[4].order == 1000);
+
+    // Clear and test capacity boundary (kMaxCallbacks) + extreme int32 orders
+    list.clear();
+    CHECK(list.count() == 0);
+    auto noop = [](void*, uint64_t*) {};
+    CHECK(list.insert(INT32_MAX, noop, nullptr) == 1);
+    CHECK(list.insert(INT32_MIN, noop, nullptr) == 1);
+    for (int i = 2; i < OrderedMidHookList::kMaxCallbacks; ++i) {
+        CHECK(list.insert(OrderedMidHookList::kMaxCallbacks - i, noop, nullptr) == 1);
+    }
+    CHECK(list.count() == OrderedMidHookList::kMaxCallbacks);
+    CHECK(list.insert(0, noop, nullptr) == 0);  // full
+    const auto* full_e = list.entries();
+    CHECK(full_e[0].order == INT32_MIN);
+    CHECK(full_e[OrderedMidHookList::kMaxCallbacks - 1].order == INT32_MAX);
+    for (int i = 1; i < OrderedMidHookList::kMaxCallbacks; ++i) {
+        CHECK(full_e[i - 1].order <= full_e[i].order);
+    }
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -1120,6 +1419,11 @@ int main() {
     test_voice_index_patches();
     test_zstd_deltas();
     test_skill_row_range_notes();
+    test_validate_vfs_path();
+    test_blob_store();
+    test_ready_registry();
+    test_menu_host_live_rows_and_api_layout();
+    test_ordered_mid_hook_list();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

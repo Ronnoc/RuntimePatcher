@@ -3,6 +3,7 @@
 #include "fefw_foundation/plugin_host_core.h"
 
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -597,5 +598,215 @@ void* ServiceRegistry::get_service(const char* name) const {
 }
 
 int ServiceRegistry::count() const { return atomic_load_acq(&count_); }
+
+// ------------------------------------------------------------------------------------------------
+// VFS path & Blob name validation
+// ------------------------------------------------------------------------------------------------
+bool validate_vfs_path(const char* path) {
+    if (!path || path[0] != '/') return false;
+    size_t len = 0;
+    for (const char* p = path; *p; ++p, ++len) {
+        if (len >= 511) return false;
+        unsigned char c = static_cast<unsigned char>(*p);
+        if (c < 0x20 || c == 0x7F || c == ':' || c == '\\') return false;
+        if (c == '.' && p[1] == '.') return false;
+    }
+    return len > 0;
+}
+
+bool validate_blob_name(const char* name) {
+    if (!name || !name[0]) return false;
+    if (name[0] == '.' && name[1] == '\0') return false;
+    size_t len = 0;
+    for (const char* p = name; *p; ++p, ++len) {
+        if (len >= BlobStore::kNameBufSize - 1) return false;
+        char c = *p;
+        bool ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-';
+        if (!ok) return false;
+        if (c == '.' && p[1] == '.') return false;
+    }
+    return len > 0;
+}
+
+// ------------------------------------------------------------------------------------------------
+// BlobStore
+// ------------------------------------------------------------------------------------------------
+void BlobStore::reset() {
+    for (int i = 0; i < count_; ++i) {
+        if (slots_[i].data) {
+            std::free(slots_[i].data);
+            slots_[i].data = nullptr;
+        }
+        std::memset(&slots_[i], 0, sizeof(slots_[i]));
+    }
+    count_ = 0;
+}
+
+int BlobStore::find_index(const char* name) const {
+    if (!name || !name[0]) return -1;
+    for (int i = 0; i < count_; ++i) {
+        if (std::strcmp(slots_[i].name, name) == 0) return i;
+    }
+    return -1;
+}
+
+BlobStore::Slot* BlobStore::find(const char* name) {
+    int idx = find_index(name);
+    return idx >= 0 ? &slots_[idx] : nullptr;
+}
+
+const BlobStore::Slot* BlobStore::find(const char* name) const {
+    int idx = find_index(name);
+    return idx >= 0 ? &slots_[idx] : nullptr;
+}
+
+int BlobStore::register_blob(const char* name, size_t max_bytes) {
+    if (!validate_blob_name(name) || max_bytes == 0 || max_bytes > kMaxBlobBytes) return 0;
+    if (Slot* existing = find(name)) {
+        return existing->max_bytes >= max_bytes ? 1 : 0;
+    }
+    if (count_ >= kMaxBlobs) return 0;
+    auto* mem = static_cast<uint8_t*>(std::malloc(max_bytes));
+    if (!mem) return 0;
+    std::memset(mem, 0, max_bytes);
+    Slot& s = slots_[count_++];
+    std::memset(&s, 0, sizeof(s));
+    std::snprintf(s.name, sizeof(s.name), "%s", name);
+    s.data = mem;
+    s.max_bytes = max_bytes;
+    s.size = 0;
+    s.loaded = false;
+    s.dirty = false;
+    s.failures = 0;
+    return 1;
+}
+
+void BlobStore::mark_loaded(int idx, const void* src, size_t src_size) {
+    Slot* s = slot(idx);
+    if (!s) return;
+    if (!s->dirty) {
+        if (src && src_size > 0) {
+            size_t n = src_size > s->max_bytes ? s->max_bytes : src_size;
+            std::memcpy(s->data, src, n);
+            s->size = n;
+        } else {
+            s->size = 0;
+        }
+    }
+    s->loaded = true;
+}
+
+int BlobStore::read_blob(const char* name, void* buf, size_t cap, size_t* out_size) const {
+    if (!validate_blob_name(name)) return -1;
+    const Slot* s = find(name);
+    if (!s) return -1;
+    if (!s->loaded) return FEFW_SETTINGS_NOT_READY;
+    if (out_size) *out_size = s->size;
+    if (!buf) return 0;
+    if (cap < s->size) return -1;
+    if (s->size > 0) std::memcpy(buf, s->data, s->size);
+    return 0;
+}
+
+int BlobStore::write_blob(const char* name, const void* data, size_t size) {
+    if (!validate_blob_name(name)) return -1;
+    Slot* s = find(name);
+    if (!s) return -1;
+    if (size > s->max_bytes) return -1;
+    if (size > 0 && !data) return -1;
+    if (size > 0) std::memcpy(s->data, data, size);
+    s->size = size;
+    s->dirty = true;
+    s->failures = 0;
+    return 0;
+}
+
+// ------------------------------------------------------------------------------------------------
+// ReadyRegistry
+// ------------------------------------------------------------------------------------------------
+int ReadyRegistry::register_callback(int order, FefwReadyFn fn, void* user) {
+    if (!fn) return 0;
+    if (lock_fn_) lock_fn_();
+    if (atomic_load_acq(&fired_) || count_ >= kMaxReadyCallbacks) {
+        if (unlock_fn_) unlock_fn_();
+        return 0;
+    }
+    int n = count_;
+    entries_[n] = {order, fn, user};
+    atomic_store_rel(&count_, n + 1);
+    if (unlock_fn_) unlock_fn_();
+    return 1;
+}
+
+bool ReadyRegistry::fire_once() {
+    if (atomic_load_acq(&fired_)) return false;
+    if (lock_fn_) lock_fn_();
+    if (atomic_exchange_acq_rel(&fired_, 1) != 0) {
+        if (unlock_fn_) unlock_fn_();
+        return false;
+    }
+    int n = count_;
+    if (n > kMaxReadyCallbacks) n = kMaxReadyCallbacks;
+    Entry sorted[kMaxReadyCallbacks];
+    for (int i = 0; i < n; ++i) sorted[i] = entries_[i];
+    if (unlock_fn_) unlock_fn_();
+    insertion_sort_by_order(sorted, n);
+    for (int i = 0; i < n; ++i) sorted[i].fn(sorted[i].user);
+    return true;
+}
+
+bool ReadyRegistry::has_fired() const { return atomic_load_acq(&fired_) != 0; }
+
+int ReadyRegistry::count() const { return atomic_load_acq(&count_); }
+
+// ------------------------------------------------------------------------------------------------
+// OrderedMidHookList
+// ------------------------------------------------------------------------------------------------
+void OrderedMidHookList::clear() {
+    counts_[0] = 0;
+    counts_[1] = 0;
+    next_seq_ = 0;
+    atomic_store_rel(&active_, 0);
+}
+
+int OrderedMidHookList::insert(int32_t order, FefwMidHookFn fn, void* user) {
+    if (!fn) return 0;
+    int cur = active_;
+    int n = counts_[cur];
+    if (n >= kMaxCallbacks) return 0;
+    int next = cur ^ 1;
+    uint32_t seq = next_seq_++;
+    int pos = 0;
+    while (pos < n) {
+        const Entry& e = bufs_[cur][pos];
+        if (e.order > order || (e.order == order && e.seq > seq)) break;
+        bufs_[next][pos] = e;
+        ++pos;
+    }
+    bufs_[next][pos] = {fn, user, order, seq};
+    for (int i = pos; i < n; ++i) {
+        bufs_[next][i + 1] = bufs_[cur][i];
+    }
+    counts_[next] = n + 1;
+    atomic_store_rel(&active_, next);
+    return 1;
+}
+
+int OrderedMidHookList::count() const {
+    int idx = atomic_load_acq(&active_);
+    return counts_[idx];
+}
+
+const OrderedMidHookList::Entry* OrderedMidHookList::entries() const {
+    int idx = atomic_load_acq(&active_);
+    return bufs_[idx];
+}
+
+void OrderedMidHookList::dispatch(uint64_t* ctx) const {
+    int idx = atomic_load_acq(&active_);
+    const Entry* e = bufs_[idx];
+    int n = counts_[idx];
+    for (int i = 0; i < n; ++i) e[i].fn(e[i].user, ctx);
+}
 
 }  // namespace fefw_foundation
