@@ -21,16 +21,25 @@ Each release is built for one game version (noted in the release); other version
 
 - **Multiple mods side by side, no merging.** Each mod ships a `manifest.json`, packaged as
   `romfs/GameData/Classes/<mod_id>.json` (plain-text JSON shared by PC and emulator; legacy `.delta` is still
-  supported). At runtime `Job.bin`, `Skill.bin`, `AssetTable.bin`,
-  `Msg/<lang>/*.msbt.zst` and `Layout/Textures/Icon_*.arc.zst` are read from the active RomFS (including any
-  other mod's replacement files), patched and served from memory.
-- **Asset deduplication (`file_aliases` & `bntx_aliases`).** Manifests can map multiple virtual RomFS paths to a
-  single shared source file (`file_aliases`), or share one standalone `.bntx`/`.bntx.zst` while renaming its
-  internal texture name in memory (`bntx_aliases`), avoiding duplicated textures or audio files on disk.
+  supported) or directly alongside script mods as `romfs/fefw/scripts/<mod_id>/data.json` (respecting sibling
+  `script.json` `"enabled": false`). At runtime `Job.bin`, `Skill.bin`, `AssetTable.bin`,
+  `Msg/<lang>/*.msbt.zst`, `Layout/Textures/Icon_*.arc.zst`, and standalone `.bntx`/`.bntx.zst` assets are read from
+  the active RomFS (including any other mod's replacement files), patched and served from memory.
+- **Rich declarative table ops & field-name addressing.** `table_patches` supports `APPEND_ROW`, `PATCH_ROW`,
+  `DELETE_ROW`, `INSERT_GROUP_ROW`, `UPSERT_GROUP_ROW`, `PATCH_GROUP_ROW_WHERE`, and `DELETE_GROUP_ROW`. Columns may
+  be addressed either by numeric index or exact BDAT field name, and `column_ops` supports cooperative multi-mod
+  mutations (`ARRAY_APPEND_UNIQUE`, `ARRAY_APPEND`, `ARRAY_REMOVE`, `FLAGS_OR`, `FLAGS_AND_NOT`) so multiple mods
+  can modify the same row without overwriting each other.
+- **Stage-0 asset chaining (`file_aliases`, `bntx_aliases`, `zstd_deltas`).** Manifests can map multiple virtual
+  RomFS paths to a single shared source file (`file_aliases`, up to depth 4 with cycle detection), share one
+  standalone `.bntx`/`.bntx.zst` while renaming its internal texture name (`bntx_aliases`), or reconstruct assets
+  from prefix-compressed deltas (`zstd_deltas`). All Stage-0 outputs materialize before later stages, so cloned
+  tables or assets can be patched cleanly by `table_patches` / `bntx_patches` / `bntx_replace`.
+- **In-place texture replacement (`bntx_patches` & `bntx_replace`).** `bntx_patches` supports in-place texture
+  replacement (`replace`, `linear` `"rgba8"`/`"bc7"` with automatic Switch 2 block-linear swizzling and multi-file
+  SARC sibling preservation); `bntx_replace` replaces standalone `.bntx`/`.bntx.zst` textures directly.
 - **Incremental voice stream index (`voice_index_patches`).** Manifests can register new audio clips into
   `Sound/V_*.bin` stream indices at runtime instead of shipping full copies of the index files.
-- **Zstd prefix deltas (`zstd_deltas`).** Manifests can ship prefix-compressed delta files against a shared base
-  asset and reconstruct the target file (optionally re-compressed as `.zst`) on the fly in memory.
 - **Vanilla data stays intact.** New table rows are appended; existing rows and indices are never moved.
 - **No game file changes.** The default loader is a small `main` IPS that loads `runtime_patcher.nro` through
   the game's own `nn::ro`. A static `subsdk9` loader is available as a fallback.
@@ -54,7 +63,7 @@ python tools/build_emulator_mod.py all --deploy   # build foundation (NRO loader
   unified bootstrap those branch into) and `romfs/fefw/runtime_patcher.nro|nrr`, loaded after boot through the game's
   own `nn::ro`. Two mid-hook installation modes are supported:
   - `--hook-mode static` (default): `exefs/<main build id>.ips` redirects both the 8 `nn::fs`/`nn::hid` PLT entries
-    and up to 128 static mid-function hook sites in `main`'s `.text` tail cave; no `main.npdm` patch required.
+    and up to 144 static mid-function hook sites in `main`'s `.text` tail cave; no `main.npdm` patch required.
   - `--hook-mode dynamic`: `exefs/<main build id>.ips` redirects **only** the 8 PLT entries (320 bytes, zero static
     mid-hook IPS collisions) and packages a KAC-patched `exefs/main.npdm` (generated from your vanilla `main.npdm` by
     `tools/npdm_patcher.py`) so `runtime_patcher.nro` installs mid-function hooks lazily at runtime via on-demand

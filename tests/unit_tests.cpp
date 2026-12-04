@@ -1811,6 +1811,244 @@ static void test_menu_host_config_tab() {
     g_fake_env = nullptr;
 }
 
+static void test_v13_table_ops_and_column_ops() {
+    // 1. Inline table with array + flags + continuation row for column_ops & DELETE_ROW.
+    GameTable t;
+    t.name = "Hero";
+    t.version = (1ULL << 32) | 0x20251201ULL;
+    t.fields = {
+        {"Name", "string", 8, 32},
+        {"Tags", "string[]", 16, 40},
+        {"Flags", "b8", 1, 56},
+    };
+    t.row_size = 64;
+    auto mk_row = [&](const std::string& k, const std::string& nm, std::vector<std::string> tags, uint32_t fl) {
+        TableRow r;
+        r.key = k;
+        r.group = k;
+        TableArray1D arr;
+        for (const auto& s : tags) arr.push_back(TableValue::make_string(s));
+        r.values = {TableValue::make_string(nm), TableValue::make_array1d(std::move(arr)),
+                    TableValue::make_flags(fl, 8)};
+        return r;
+    };
+    t.rows.push_back(mk_row("H_1", "Alpha", {"T_A"}, 0x01u));
+    t.rows.push_back(mk_row("", "AlphaCont", {}, 0x00u));
+    t.rows.push_back(mk_row("H_2", "Beta", {}, 0x02u));
+    t.renumber_inline();
+
+    // 2. Grouped table for UPSERT_GROUP_ROW, PATCH_GROUP_ROW_WHERE, DELETE_GROUP_ROW & empty-group null ptr.
+    GameTable g;
+    g.name = "Shop";
+    g.version = (2ULL << 32) | 0x20251201ULL;
+    g.grouped = true;
+    g.fields = {
+        {"Item", "string", 8, 32},
+        {"Price", "s32", 4, 40},
+        {"Stock", "s32", 4, 44},
+    };
+    g.row_size = 48;
+    TableGroup g0;
+    g0.key = "Shop_A";
+    g0.index = 0;
+    g0.count = 1;
+    g.groups.push_back(g0);
+    {
+        TableRow r = g.make_blank_row();
+        r.key = "Shop_A";
+        r.group = "Shop_A";
+        r.values[0] = TableValue::make_string("IID_1");
+        r.values[1] = TableValue::make_int(100);
+        r.values[2] = TableValue::make_int(5);
+        g.rows.push_back(std::move(r));
+    }
+    g.renumber_group(0);
+
+    std::vector<uint8_t> base_bytes = GameTable::write_sheets({t, g});
+
+    // Two mods cooperatively patching Hero & Shop via VFS overlay (using field names, column_ops, UPSERT_GROUP_ROW).
+    std::map<std::string, std::string> files;
+    files["/ov/GameData/Classes/mod_a.json"] = R"({
+      "id": "mod_a",
+      "table_patches": {
+        "GameData/Test.bin": [
+          { "op": "PATCH_EXISTING_ROW", "sheet_name": "Hero", "target_key": "H_2",
+            "columns": { "Name": "BetaRenamed" },
+            "column_ops": [
+              { "column": "Tags", "mode": "ARRAY_APPEND_UNIQUE", "values": ["T_X", "T_Y", "T_X"] },
+              { "column": "Flags", "mode": "FLAGS_OR", "mask": 4 }
+            ] },
+          { "op": "DELETE_ROW", "sheet_name": "Hero", "target_key": "H_1" },
+          { "op": "UPSERT_GROUP_ROW", "sheet_name": "Shop", "group": "Shop_Custom", "unique_column": "Item",
+            "columns": { "Item": "IID_ModA", "Price": 500, "Stock": 3 } },
+          { "op": "DELETE_GROUP_ROW", "sheet_name": "Shop", "group": "Shop_A", "match_column": "Item", "equals": "IID_1" }
+        ]
+      }
+    })";
+    files["/ov/GameData/Classes/mod_b.json"] = R"({
+      "id": "mod_b",
+      "table_patches": {
+        "/GameData/Test.bin": [
+          { "op": "PATCH_EXISTING_ROW", "sheet_name": "Hero", "target_key": "H_2",
+            "column_ops": [
+              { "column": "Tags", "mode": "ARRAY_APPEND_UNIQUE", "values": ["T_Y", "T_Z"] },
+              { "column": "Tags", "mode": "ARRAY_REMOVE", "values": ["T_X"] },
+              { "column": "Flags", "mode": "FLAGS_AND_NOT", "mask": 2 }
+            ] },
+          { "op": "UPSERT_GROUP_ROW", "sheet_name": "Shop", "group": "Shop_Custom", "unique_column": "Item",
+            "columns": { "Item": "IID_ModB", "Price": 900 } },
+          { "op": "PATCH_GROUP_ROW_WHERE", "sheet_name": "Shop", "group": "Shop_Custom",
+            "match_column": "Item", "equals": "IID_ModA", "columns": { "Price": 450 } }
+        ]
+      }
+    })";
+
+    HostFs fs{};
+    fs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+        auto it = files.find(p);
+        if (it == files.end()) return false;
+        out.assign(it->second.begin(), it->second.end());
+        return true;
+    };
+    fs.list_dir = [&](const std::string& d, std::vector<HostDirEntry>& out) {
+        out.clear();
+        if (d == "/ov/GameData/Classes") {
+            out.push_back({"mod_a.json", false});
+            out.push_back({"mod_b.json", false});
+            return true;
+        }
+        return false;
+    };
+
+    VfsOverlayPlan plan;
+    CHECK(plan_vfs_overlays({"/ov"}, fs, plan));
+    CHECK(plan.targets("/GameData/Test.bin"));
+    std::vector<uint8_t> synth;
+    std::string err;
+    CHECK(synthesize_vfs_file(plan, "/GameData/Test.bin",
+                              [&](const std::string& p, std::vector<uint8_t>& b) {
+                                  if (p != "/GameData/Test.bin") return false;
+                                  b = base_bytes;
+                                  return true;
+                              },
+                              synth, &err));
+    std::vector<GameTable> res;
+    CHECK(GameTable::read_sheets(synth, res, true, &err));
+    CHECK(res.size() == 2);
+    if (res.size() == 2) {
+        // Hero: H_1 + its continuation row both deleted; only H_2 remains.
+        CHECK(res[0].rows.size() == 1);
+        const TableRow* h2 = res[0].find_row("H_2");
+        CHECK(h2 != nullptr);
+        if (h2) {
+            CHECK(h2->values[0].str_val == "BetaRenamed");
+            CHECK(h2->values[1].arr_1d.size() == 2);
+            CHECK(h2->values[1].arr_1d[0].str_val == "T_Y");
+            CHECK(h2->values[1].arr_1d[1].str_val == "T_Z");
+            // Started 0x02 | 0x04 = 0x06, then & ~0x02 = 0x04
+            CHECK(h2->values[2].flags_val.bits == 0x04u);
+        }
+        // Shop: Shop_A emptied cleanly (count == 0, roundtripped); Shop_Custom has both ModA (patched price 450) & ModB (blank Stock -> null, NOT ModA's Stock=3!).
+        CHECK(res[1].groups.size() == 2);
+        if (res[1].groups.size() == 2) {
+            CHECK(res[1].groups[0].key == "Shop_A" && res[1].groups[0].count == 0);
+            CHECK(res[1].groups[1].key == "Shop_Custom" && res[1].groups[1].count == 2);
+        }
+        CHECK(res[1].rows.size() == 2);
+        if (res[1].rows.size() == 2) {
+            CHECK(res[1].rows[0].values[0].str_val == "IID_ModA" && res[1].rows[0].values[1].int_val == 450);
+            CHECK(res[1].rows[1].values[0].str_val == "IID_ModB" && res[1].rows[1].values[1].int_val == 900);
+            CHECK(res[1].rows[1].values[2].is_null() || res[1].rows[1].values[2].int_val == 0);
+        }
+    }
+}
+
+static void test_v13_stage0_alias_and_script_data_discovery() {
+    GameTable base_t = make_table();
+    std::vector<uint8_t> base_bytes = GameTable::write_sheets({base_t});
+
+    std::map<std::string, std::string> files;
+    // Active script mod with co-located data.json (id defaulted from folder name), aliasing + patching a brand-new .bin
+    files["/ov/fefw/scripts/my_stage/script.json"] = R"({"id":"my_stage","enabled":true})";
+    files["/ov/fefw/scripts/my_stage/data.json"] = R"({
+      "file_aliases": {
+        "/GameData/Dispos/NewStage.bin": "/GameData/Dispos/BaseStage.bin",
+        "/GameData/CycleA.bin": "/GameData/CycleB.bin",
+        "/GameData/CycleB.bin": "/GameData/CycleA.bin"
+      },
+      "table_patches": {
+        "GameData/Dispos/NewStage.bin": [
+          { "op": "UPSERT_KEYED_ROW", "sheet": 0, "key": "UID_BOSS", "clone_from": "UID_A",
+            "columns": { "1": 99 } }
+        ]
+      }
+    })";
+    // Disabled script mod: sibling script.json enabled=false must skip data.json
+    files["/ov/fefw/scripts/disabled_mod/script.json"] = R"({"id":"disabled_mod","enabled":false})";
+    files["/ov/fefw/scripts/disabled_mod/data.json"] = R"({
+      "file_aliases": { "/GameData/ShouldNotExist.bin": "/GameData/Dispos/BaseStage.bin" }
+    })";
+
+    HostFs fs{};
+    fs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+        auto it = files.find(p);
+        if (it == files.end()) return false;
+        out.assign(it->second.begin(), it->second.end());
+        return true;
+    };
+    fs.list_dir = [&](const std::string& d, std::vector<HostDirEntry>& out) {
+        out.clear();
+        if (d == "/ov/fefw/scripts") {
+            out.push_back({"disabled_mod", true});
+            out.push_back({"my_stage", true});
+            return true;
+        }
+        return false;
+    };
+
+    VfsOverlayPlan plan;
+    CHECK(plan_vfs_overlays({"/ov"}, fs, plan));
+    CHECK(plan.applied_mods.size() == 1 && plan.applied_mods[0] == "my_stage");
+    CHECK(plan.targets("/GameData/Dispos/NewStage.bin"));
+    CHECK(!plan.targets("/GameData/ShouldNotExist.bin"));
+
+    std::vector<uint8_t> synth;
+    std::string err;
+    CHECK(synthesize_vfs_file(plan, "/GameData/Dispos/NewStage.bin",
+                              [&](const std::string& p, std::vector<uint8_t>& b) {
+                                  if (p != "/GameData/Dispos/BaseStage.bin") return false;
+                                  b = base_bytes;
+                                  return true;
+                              },
+                              synth, &err));
+    std::vector<GameTable> res;
+    CHECK(GameTable::read_sheets(synth, res, true, &err));
+    CHECK(res.size() == 1 && res[0].find_row("UID_BOSS") != nullptr);
+    if (res.size() == 1 && res[0].find_row("UID_BOSS")) {
+        CHECK(res[0].find_row("UID_BOSS")->values[1].int_val == 99);
+    }
+
+    // Cycle in file_aliases must fail cleanly without infinite loop
+    std::vector<uint8_t> cyc;
+    std::string cyc_err;
+    CHECK(!synthesize_vfs_file(plan, "/GameData/CycleA.bin",
+                               [&](const std::string&, std::vector<uint8_t>&) { return false; }, cyc, &cyc_err));
+    CHECK(cyc_err.find("Cycle") != std::string::npos);
+}
+
+static void test_v13_bntx_swizzle_and_replace() {
+    // Non-aligned dimensions must allocate full GOB-padded Switch 2 buffers without dropping pixels.
+    std::vector<uint8_t> lin_rgba(20u * 10u * 4u, 0xCC);
+    auto sw_rgba = swizzle_rgba_switch2(lin_rgba.data(), 20, 10, 2);
+    // row_bytes=80 -> blocks_across=2; block_rows=32 -> blocks_down=1; block_bytes=2048 => 4096 bytes.
+    CHECK(sw_rgba.size() == 4096u);
+
+    std::vector<uint8_t> lin_bc7(5u * 3u * 16u, 0x77);
+    auto sw_bc7 = swizzle_bc7_switch2(lin_bc7.data(), 20, 12, 1);
+    // bw=5, row_bytes=80 -> blocks_across=2; bh=3, block_rows=16 -> blocks_down=1; block_bytes=1024 => 2048 bytes.
+    CHECK(sw_bc7.size() == 2048u);
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -1836,6 +2074,9 @@ int main() {
     test_ordered_mid_hook_list();
     test_dynpatch_arm64();
     test_menu_host_config_tab();
+    test_v13_table_ops_and_column_ops();
+    test_v13_stage0_alias_and_script_data_discovery();
+    test_v13_bntx_swizzle_and_replace();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

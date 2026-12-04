@@ -665,6 +665,136 @@ void apply_class_manifest_to_asset_table(std::vector<GameTable>& asset_sheets, c
     }
 }
 
+// Strict column resolver: accepts ASCII digits (0..fields.size()-1) OR exact field name.
+// Returns -1 on miss (never silently falls back to column 0 like std::atoi).
+int resolve_column_index(const GameTable& sheet, const std::string& col_spec) {
+    if (col_spec.empty()) return -1;
+    bool all_digits = true;
+    for (char c : col_spec) {
+        if (c < '0' || c > '9') {
+            all_digits = false;
+            break;
+        }
+    }
+    if (all_digits) {
+        size_t idx = 0;
+        for (char c : col_spec) {
+            idx = idx * 10u + static_cast<size_t>(c - '0');
+            if (idx >= sheet.fields.size()) return -1;
+        }
+        return static_cast<int>(idx);
+    }
+    for (size_t i = 0; i < sheet.fields.size(); ++i) {
+        if (sheet.fields[i].name == col_spec) return static_cast<int>(i);
+    }
+    return -1;
+}
+
+int resolve_column_val(const GameTable& sheet, const JsonVal* v, int def = -1) {
+    if (!v) return def;
+    if (v->is_num()) {
+        int ci = static_cast<int>(v->num_val);
+        return (ci >= 0 && static_cast<size_t>(ci) < sheet.fields.size()) ? ci : -1;
+    }
+    if (v->is_str()) return resolve_column_index(sheet, v->str_val);
+    return def;
+}
+
+void apply_columns_to_row(const GameTable& sheet, TableRow& row, const JsonVal* cols) {
+    if (!cols || !cols->is_obj()) return;
+    if (row.values.size() < sheet.fields.size()) {
+        row.values.resize(sheet.fields.size(), TableValue::make_null());
+    }
+    for (const auto& [c_str, jval] : cols->obj_val) {
+        int ci = resolve_column_index(sheet, c_str);
+        if (ci >= 0 && static_cast<size_t>(ci) < sheet.fields.size()) {
+            row.values[static_cast<size_t>(ci)] = json_to_table_value(jval, sheet.fields[static_cast<size_t>(ci)]);
+        }
+    }
+}
+
+void apply_column_ops_to_row(const GameTable& sheet, TableRow& row, const JsonVal* ops_arr) {
+    if (!ops_arr || !ops_arr->is_arr()) return;
+    if (row.values.size() < sheet.fields.size()) {
+        row.values.resize(sheet.fields.size(), TableValue::make_null());
+    }
+    for (const auto& cop : ops_arr->arr_val) {
+        if (!cop.is_obj()) continue;
+        int ci = resolve_column_val(sheet, cop.get("column"), -1);
+        if (ci < 0 || static_cast<size_t>(ci) >= sheet.fields.size()) continue;
+        const TableField& field = sheet.fields[static_cast<size_t>(ci)];
+        TableValue& cell = row.values[static_cast<size_t>(ci)];
+        std::string mode = cop.str_or("mode");
+        if (mode.empty()) mode = cop.str_or("op");
+
+        if (mode == "ARRAY_APPEND_UNIQUE" || mode == "ARRAY_APPEND") {
+            const bool unique = (mode == "ARRAY_APPEND_UNIQUE");
+            if (cell.kind != TableValue::Kind::kArray1D) {
+                cell = TableValue::make_array1d({});
+            }
+            const JsonVal* vals = cop.get("values");
+            TableField elem_field = field;
+            elem_field.type_name = field.element_type();
+            auto push_one = [&](const JsonVal& jv) {
+                TableValue tv = json_to_table_value(jv, elem_field);
+                if (unique) {
+                    std::string s = tv.to_string();
+                    for (const auto& ex : cell.arr_1d) {
+                        if (ex.to_string() == s) return;
+                    }
+                }
+                cell.arr_1d.push_back(std::move(tv));
+            };
+            if (vals && vals->is_arr()) {
+                for (const auto& jv : vals->arr_val) push_one(jv);
+            } else if (const JsonVal* single = cop.get("value")) {
+                push_one(*single);
+            }
+        } else if (mode == "ARRAY_REMOVE") {
+            if (cell.kind != TableValue::Kind::kArray1D) continue;
+            std::set<std::string> targets;
+            TableField elem_field = field;
+            elem_field.type_name = field.element_type();
+            if (const JsonVal* vals = cop.get("values"); vals && vals->is_arr()) {
+                for (const auto& jv : vals->arr_val) {
+                    targets.insert(json_to_table_value(jv, elem_field).to_string());
+                }
+            } else if (const JsonVal* single = cop.get("value")) {
+                targets.insert(json_to_table_value(*single, elem_field).to_string());
+            }
+            if (!targets.empty()) {
+                cell.arr_1d.erase(
+                    std::remove_if(cell.arr_1d.begin(), cell.arr_1d.end(),
+                                   [&](const TableValue& v) { return targets.count(v.to_string()) != 0; }),
+                    cell.arr_1d.end());
+            }
+        } else if (mode == "FLAGS_OR" || mode == "FLAGS_AND_NOT") {
+            uint32_t mask = static_cast<uint32_t>(cop.int_or("mask", cop.int_or("value", 0)));
+            const bool is_or = (mode == "FLAGS_OR");
+            if (cell.kind == TableValue::Kind::kNull) {
+                std::string tn = field.type_name;
+                if (tn == "b8" || tn == "b16" || tn == "b32" ||
+                    tn.find("flag") != std::string::npos || tn.find("Flag") != std::string::npos ||
+                    tn.find("bit") != std::string::npos || tn.find("Bit") != std::string::npos) {
+                    int w = (tn == "b32") ? 32 : (tn == "b16") ? 16 : (tn == "b8") ? 8 : (field.size > 0 ? field.size * 8 : 8);
+                    cell = TableValue::make_flags(0u, w);
+                } else {
+                    cell = TableValue::make_int(0);
+                }
+            }
+            if (cell.kind == TableValue::Kind::kFlags) {
+                if (is_or) cell.flags_val.bits |= mask;
+                else cell.flags_val.bits &= ~mask;
+            } else if (cell.kind == TableValue::Kind::kInt) {
+                uint64_t u = static_cast<uint64_t>(cell.int_val);
+                if (is_or) u |= static_cast<uint64_t>(mask);
+                else u &= ~static_cast<uint64_t>(mask);
+                cell.int_val = static_cast<int64_t>(u);
+            }
+        }
+    }
+}
+
 void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& patches_arr) {
     if (!patches_arr.is_arr()) return;
     for (const auto& op : patches_arr.arr_val) {
@@ -679,14 +809,8 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
             std::string clone_from = op.str_or("clone_from");
             if (key.empty()) continue;
             TableRow& row = sheet.upsert_keyed_row(key, clone_from);
-            if (const auto* cols = op.get("columns"); cols && cols->is_obj()) {
-                for (const auto& [c_str, jval] : cols->obj_val) {
-                    int ci = std::atoi(c_str.c_str());
-                    if (ci >= 0 && static_cast<size_t>(ci) < sheet.fields.size()) {
-                        row.values[static_cast<size_t>(ci)] = json_to_table_value(jval, sheet.fields[static_cast<size_t>(ci)]);
-                    }
-                }
-            }
+            apply_columns_to_row(sheet, row, op.get("columns"));
+            apply_column_ops_to_row(sheet, row, op.get("column_ops"));
         } else if (type == "APPEND_MATRIX_ROW") {
             // Square "row x row" sheets where each row holds one array entry per row of the sheet, in row order
             // (e.g. a pair-affinity table stored as an upper triangle):
@@ -695,7 +819,7 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
             // Appends the row (array of N+1 zeros) and pads every existing row's array to N+1 entries with its
             // pair value, so several mods can each append a row. Idempotent: skipped when the key exists.
             std::string key = op.str_or("key");
-            int col = static_cast<int>(op.int_or("column", 0));
+            int col = resolve_column_val(sheet, op.get("column"), 0);
             if (key.empty() || col < 0 || static_cast<size_t>(col) >= sheet.fields.size() || sheet.find_row(key)) continue;
             const auto* pair = op.get("pair");
             int64_t def = pair && pair->is_obj() ? pair->int_or("default", 0) : 0;
@@ -714,95 +838,121 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
             std::string key = op.str_or("target_key");
             TableRow* row = sheet.find_row(key);
             if (!row) continue;
-            if (const auto* cols = op.get("columns"); cols && cols->is_obj()) {
-                for (const auto& [c_str, jval] : cols->obj_val) {
-                    int ci = std::atoi(c_str.c_str());
-                    if (ci >= 0 && static_cast<size_t>(ci) < sheet.fields.size()) {
-                        row->values[static_cast<size_t>(ci)] = json_to_table_value(jval, sheet.fields[static_cast<size_t>(ci)]);
-                    }
-                }
-            }
+            apply_columns_to_row(sheet, *row, op.get("columns"));
+            apply_column_ops_to_row(sheet, *row, op.get("column_ops"));
         } else if (type == "PATCH_ROW_WHERE") {
             // Keyless rows matched by a column's value: { "op": "PATCH_ROW_WHERE", "sheet": 0, "match_column": 0,
-            //   "equals": "機能開放_資格試験", "columns": { "1": 1 } } -- patches every matching row
-            int mc = static_cast<int>(op.int_or("match_column", 0));
+            //   "equals": "...", "columns": { "1": 1 } } -- patches every matching row
+            int mc = resolve_column_val(sheet, op.get("match_column"), 0);
             std::string want = op.str_or("equals");
             if (mc < 0 || static_cast<size_t>(mc) >= sheet.fields.size()) continue;
             for (auto& r : sheet.rows) {
                 if (static_cast<size_t>(mc) >= r.values.size() || r.values[static_cast<size_t>(mc)].to_string() != want) {
                     continue;
                 }
-                if (const auto* cols = op.get("columns"); cols && cols->is_obj()) {
-                    for (const auto& [c_str, jval] : cols->obj_val) {
-                        int ci = std::atoi(c_str.c_str());
-                        if (ci >= 0 && static_cast<size_t>(ci) < sheet.fields.size()) {
-                            r.values[static_cast<size_t>(ci)] = json_to_table_value(jval, sheet.fields[static_cast<size_t>(ci)]);
-                        }
-                    }
-                }
+                apply_columns_to_row(sheet, r, op.get("columns"));
+                apply_column_ops_to_row(sheet, r, op.get("column_ops"));
             }
-        } else if (type == "INSERT_GROUP_ROW") {
-            // Grouped sheets (HubDispos): { "op": "INSERT_GROUP_ROW", "sheet": 0, "group": "キャラ_A1",
-            //   "unique_column": 1, "columns": { "0": "PID_...", "1": "label", ... } }
-            // Idempotent: skipped when the group already has a row with the same value in `unique_column`.
+        } else if (type == "PATCH_GROUP_ROW_WHERE") {
             std::string group = op.str_or("group");
-            int uniq = static_cast<int>(op.int_or("unique_column", -1));
+            int mc = resolve_column_val(sheet, op.get("match_column"), 0);
+            std::string want = op.str_or("equals");
+            if (group.empty() || mc < 0 || static_cast<size_t>(mc) >= sheet.fields.size()) continue;
+            for (auto& r : sheet.rows) {
+                if (r.group != group || static_cast<size_t>(mc) >= r.values.size() ||
+                    r.values[static_cast<size_t>(mc)].to_string() != want) {
+                    continue;
+                }
+                apply_columns_to_row(sheet, r, op.get("columns"));
+                apply_column_ops_to_row(sheet, r, op.get("column_ops"));
+            }
+        } else if (type == "INSERT_GROUP_ROW" || type == "UPSERT_GROUP_ROW") {
+            // Grouped sheets (HubDispos, Shop, Learnsets, ...):
+            // - INSERT_GROUP_ROW: requires existing group; skips when `unique_column` matches; clones row 0 by default.
+            // - UPSERT_GROUP_ROW: creates group if missing; updates matching `unique_column` row in place; otherwise
+            //   inserts a clean field-typed blank row (unless `clone_group_index` is explicitly specified) so multiple
+            //   mods cooperatively appending to the same group are load-order independent.
+            const bool is_upsert = (type == "UPSERT_GROUP_ROW");
+            std::string group = op.str_or("group");
+            if (group.empty()) continue;
+            int uniq = resolve_column_val(sheet, op.get("unique_column"), -1);
             std::map<size_t, TableValue> new_vals;
             if (const auto* cols = op.get("columns"); cols && cols->is_obj()) {
                 for (const auto& [c_str, jval] : cols->obj_val) {
-                    int ci = std::atoi(c_str.c_str());
+                    int ci = resolve_column_index(sheet, c_str);
                     if (ci >= 0 && static_cast<size_t>(ci) < sheet.fields.size()) {
                         new_vals[static_cast<size_t>(ci)] = json_to_table_value(jval, sheet.fields[static_cast<size_t>(ci)]);
                     }
                 }
             }
-            bool duplicate = false;
+            TableRow* matched = nullptr;
             if (uniq >= 0) {
                 auto it = new_vals.find(static_cast<size_t>(uniq));
-                for (const auto& r : sheet.rows) {
+                for (auto& r : sheet.rows) {
                     if (it != new_vals.end() && r.group == group && static_cast<size_t>(uniq) < r.values.size() &&
                         r.values[static_cast<size_t>(uniq)].to_string() == it->second.to_string()) {
-                        duplicate = true;
+                        matched = &r;
                         break;
                     }
                 }
             }
-            if (duplicate) continue;
-            // clone a row of the group (default: its first) so array columns start as valid empty arrays
+            if (matched) {
+                if (is_upsert) {
+                    apply_columns_to_row(sheet, *matched, op.get("columns"));
+                    apply_column_ops_to_row(sheet, *matched, op.get("column_ops"));
+                }
+                continue;
+            }
             const TableRow* proto = nullptr;
-            int ci_src = static_cast<int>(op.int_or("clone_group_index", 0));
-            for (const auto& r : sheet.rows) {
-                if (r.group == group && r.sub == ci_src) {
-                    proto = &r;
-                    break;
+            const bool has_explicit_clone = (op.get("clone_group_index") != nullptr || !op.str_or("clone_from_group").empty());
+            if (!is_upsert || has_explicit_clone) {
+                std::string src_group = op.str_or("clone_from_group", group);
+                int ci_src = static_cast<int>(op.int_or("clone_group_index", 0));
+                for (const auto& r : sheet.rows) {
+                    if (r.group == src_group && r.sub == ci_src) {
+                        proto = &r;
+                        break;
+                    }
                 }
             }
-            if (TableRow* row = sheet.insert_group_row(group, proto)) {
+            if (TableRow* row = sheet.insert_group_row(group, proto, is_upsert)) {
                 for (auto& [ci, v] : new_vals) row->values[ci] = std::move(v);
+                apply_column_ops_to_row(sheet, *row, op.get("column_ops"));
+            }
+        } else if (type == "DELETE_ROW") {
+            std::string key = op.str_or("target_key");
+            if (!key.empty()) {
+                sheet.delete_row_by_key(key);
+            } else if (op.get("match_column") != nullptr) {
+                int mc = resolve_column_val(sheet, op.get("match_column"), -1);
+                if (mc >= 0) sheet.delete_rows_where(static_cast<size_t>(mc), op.str_or("equals"));
+            }
+        } else if (type == "DELETE_GROUP_ROW") {
+            std::string group = op.str_or("group");
+            int mc = resolve_column_val(sheet, op.get("match_column"), -1);
+            if (!group.empty() && mc >= 0) {
+                sheet.delete_group_rows_where(group, static_cast<size_t>(mc), op.str_or("equals"));
             }
         } else if (type == "SET_GROUP_ROWS") {
-            // Grouped sheets (Growth 技能習得 learnsets ...): { "op": "SET_GROUP_ROWS", "sheet": 3,
+            // Grouped sheets (Growth learnsets ...): { "op": "SET_GROUP_ROWS", "sheet": 3,
             //   "group": "LID_new", "proto_group": "LID_existing", "rows": [ { "0": 1, "3": "SID_..." }, ... ] }
-            // Replaces the group's rows (the group is created at the end when missing). Each row starts from the
-            // first row of `proto_group` (or `group`) with scalars nulled and arrays emptied, then gets its columns.
+            // Replaces the group's rows (the group is created at the end when missing). Each row starts from a
+            // field-typed blank row (or zeroed proto_group row), then gets its columns.
             std::string group = op.str_or("group");
             std::string pg = op.str_or("proto_group", group);
-            const TableRow* proto = nullptr;
-            for (const auto& r : sheet.rows) {
-                if (r.group == pg) {
-                    proto = &r;
-                    break;
-                }
-            }
-            if (group.empty() || !proto) continue;
-            TableRow blank = *proto;
-            for (auto& val : blank.values) {
-                if (val.kind == TableValue::Kind::kArray1D) {
-                    val.arr_1d.clear();
-                } else if (val.kind == TableValue::Kind::kArray2D) {
-                    val.arr_2d.clear();
-                } else {
-                    val = TableValue::make_null();
+            if (group.empty()) continue;
+            TableRow blank = sheet.make_blank_row();
+            if (!pg.empty()) {
+                for (const auto& r : sheet.rows) {
+                    if (r.group == pg) {
+                        blank = r;
+                        for (auto& val : blank.values) {
+                            if (val.kind == TableValue::Kind::kArray1D) val.arr_1d.clear();
+                            else if (val.kind == TableValue::Kind::kArray2D) val.arr_2d.clear();
+                            else val = TableValue::make_null();
+                        }
+                        break;
+                    }
                 }
             }
             std::vector<TableRow> new_rows;
@@ -810,14 +960,7 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
                 for (const auto& rj : rs->arr_val) {
                     if (!rj.is_obj()) continue;
                     TableRow nr = blank;
-                    for (const auto& [c_str, jval] : rj.obj_val) {
-                        int ci = std::atoi(c_str.c_str());
-                        if (ci >= 0 && static_cast<size_t>(ci) < sheet.fields.size() &&
-                            static_cast<size_t>(ci) < nr.values.size()) {
-                            nr.values[static_cast<size_t>(ci)] =
-                                json_to_table_value(jval, sheet.fields[static_cast<size_t>(ci)]);
-                        }
-                    }
+                    apply_columns_to_row(sheet, nr, &rj);
                     new_rows.push_back(std::move(nr));
                 }
             }
@@ -835,25 +978,29 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
                         if (s.is_str()) clause.push_back(s.str_val);
                     }
                 }
-                proto = sheet.find_row_by_clause(static_cast<size_t>(cf->int_or("column", 0)), clause);
+                int ccol = resolve_column_val(sheet, cf->get("column"), 0);
+                if (ccol >= 0) proto = sheet.find_row_by_clause(static_cast<size_t>(ccol), clause);
             }
             // "clone_from_where": { "column": 0, "equals": "<string>" } -- template = first row whose string column
             // equals the value; the new row is inserted right after it (same section of a sectioned sheet).
             if (const auto* cw = op.get("clone_from_where"); !proto && cw && cw->is_obj()) {
-                size_t wc = static_cast<size_t>(cw->int_or("column", 0));
+                int wc_i = resolve_column_val(sheet, cw->get("column"), 0);
                 std::string want = cw->str_or("equals");
-                for (const auto& r : sheet.rows) {
-                    if (wc < r.values.size() && r.values[wc].kind == TableValue::Kind::kString &&
-                        r.values[wc].str_val == want) {
-                        proto = &r;
-                        break;
+                if (wc_i >= 0) {
+                    size_t wc = static_cast<size_t>(wc_i);
+                    for (const auto& r : sheet.rows) {
+                        if (wc < r.values.size() && r.values[wc].kind == TableValue::Kind::kString &&
+                            r.values[wc].str_val == want) {
+                            proto = &r;
+                            break;
+                        }
                     }
                 }
             }
             std::map<size_t, TableValue> new_vals;
             if (const auto* cols = op.get("columns"); cols && cols->is_obj()) {
                 for (const auto& [c_str, jval] : cols->obj_val) {
-                    int ci = std::atoi(c_str.c_str());
+                    int ci = resolve_column_index(sheet, c_str);
                     if (ci >= 0 && static_cast<size_t>(ci) < sheet.fields.size()) {
                         new_vals[static_cast<size_t>(ci)] = json_to_table_value(jval, sheet.fields[static_cast<size_t>(ci)]);
                     }
@@ -876,8 +1023,9 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
             for (auto& [ci, v] : new_vals) {
                 row.values[ci] = std::move(v);
             }
+            apply_column_ops_to_row(sheet, row, op.get("column_ops"));
         } else if (type == "CLONE_2D_ARRAY_CLAUSES") {
-            int col_idx = static_cast<int>(op.int_or("column", 0));
+            int col_idx = resolve_column_val(sheet, op.get("column"), 0);
             std::map<std::string, std::string> repl;
             if (const auto* r_obj = op.get("replacements"); r_obj && r_obj->is_obj()) {
                 for (const auto& [k, v] : r_obj->obj_val) {
@@ -957,6 +1105,7 @@ bool read_mod_res(const DiscoveredMod& m, const std::string& file_name, std::vec
     const std::string custom = m.manifest.str_or("resources_dir");
     if (!custom.empty()) dirs.push_back(path_join(m.mod_root, custom));
     dirs.push_back(path_join(m.mod_root, "resources"));
+    dirs.push_back(m.mod_root);
     dirs.push_back(path_join(path_join(path_join(path_join(m.mod_root, "romfs"), "GameData"), "Classes"), "resources"));
     for (const auto& d : dirs) {
         if (read_host_file(path_join(d, file_name), out)) return true;
@@ -967,13 +1116,42 @@ bool read_mod_res(const DiscoveredMod& m, const std::string& file_name, std::vec
 void try_register_manifest_json(const std::string& json_str,
                                 const std::string& mod_root,
                                 std::vector<DiscoveredMod>& out_mods,
-                                std::set<std::string>& seen_ids) {
+                                std::set<std::string>& seen_ids,
+                                const std::string& default_id = "") {
     JsonVal jv;
     if (JsonParser(json_str).parse(jv) && jv.is_obj()) {
         std::string id = jv.str_or("id");
+        if (id.empty()) id = default_id;
         if (!id.empty() && jv.bool_or("enabled", true) && seen_ids.insert(id).second) {
             out_mods.push_back({id, mod_root, std::move(jv)});
         }
+    }
+}
+
+void discover_script_data_manifests(const std::string& scripts_root,
+                                    std::vector<DiscoveredMod>& out_mods,
+                                    std::set<std::string>& seen_ids) {
+    std::vector<HostDirEntry> dirs;
+    if (!g_host_fs->list_dir || !g_host_fs->list_dir(scripts_root, dirs)) return;
+    std::sort(dirs.begin(), dirs.end(),
+              [](const HostDirEntry& a, const HostDirEntry& b) { return a.name < b.name; });
+    for (const auto& d : dirs) {
+        if (!d.is_dir || d.name.empty() || d.name[0] == '.') continue;
+        std::string mod_dir = path_join(scripts_root, d.name);
+        std::vector<uint8_t> data_raw;
+        if (!read_host_file(path_join(mod_dir, "data.json"), data_raw)) continue;
+
+        // If sibling script.json explicitly disables this script mod, skip its data.json too.
+        std::vector<uint8_t> script_raw;
+        if (read_host_file(path_join(mod_dir, "script.json"), script_raw)) {
+            JsonVal sj;
+            std::string ss(reinterpret_cast<const char*>(script_raw.data()), script_raw.size());
+            if (JsonParser(ss).parse(sj) && sj.is_obj() && !sj.bool_or("enabled", true)) {
+                continue;
+            }
+        }
+        std::string ds(reinterpret_cast<const char*>(data_raw.data()), data_raw.size());
+        try_register_manifest_json(ds, mod_dir, out_mods, seen_ids, d.name);
     }
 }
 
@@ -1016,6 +1194,12 @@ void discover_mods_in_overlay(const std::string& ov_dir,
             }
         }
     }
+
+    // Check 1b: unified script-mod co-located data manifests:
+    //   <ov_dir>/fefw/scripts/<id>/data.json       (Switch Contents / PC <mod>/romfs)
+    //   <ov_dir>/romfs/fefw/scripts/<id>/data.json (source-tree / offline tools)
+    discover_script_data_manifests(path_join(path_join(ov_dir, "fefw"), "scripts"), out_mods, seen_ids);
+    discover_script_data_manifests(path_join(path_join(path_join(ov_dir, "romfs"), "fefw"), "scripts"), out_mods, seen_ids);
 
     // Check 2: Mods/<mod_id>/manifest.json inside ov_dir
     std::vector<std::string> candidate_manifests;
@@ -1236,8 +1420,10 @@ struct VfsOverlayPlan::Impl {
     // Generic message patches: file stem (e.g. "Person", "LG_Common") -> lang -> label -> text, plus ATR specs.
     std::map<std::string, std::map<std::string, std::map<std::string, std::string>>> msbt_text;
     std::map<std::string, std::map<std::string, MsbtAtrSpec>> msbt_atr;
-    // Generic texture additions to SARC/BNTX archives: vpath -> patches
+    // Generic texture additions/replacements in SARC/BNTX archives: vpath -> patches
     std::map<std::string, std::vector<BntxTexturePatch>> bntx_patches;
+    // Standalone BNTX (.bntx / .bntx.zst) pixel replacements: vpath -> patches
+    std::map<std::string, std::vector<BntxTexturePatch>> bntx_replace;
     // Generic pass-through file aliases: target_vpath -> source_vpath
     std::map<std::string, std::string> file_aliases;
     // Standalone BNTX (.bntx / .bntx.zst) aliases with optional texture renaming: target_vpath -> spec
@@ -1338,9 +1524,9 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
 
         // Generic arbitrary `.bin` table patches ("table_patches": { "/GameData/Item.bin": [ ... ] })
         if (const auto* tp = m.manifest.get("table_patches"); tp && tp->is_obj()) {
-            for (const auto& [vpath, ops] : tp->obj_val) {
-                if (ops.is_arr()) {
-                    custom_table_patches[vpath].push_back({m.id, ops});
+            for (const auto& [vpath_raw, ops] : tp->obj_val) {
+                if (ops.is_arr() && !vpath_raw.empty()) {
+                    custom_table_patches[normalize_vpath(vpath_raw)].push_back({m.id, ops});
                 }
             }
         }
@@ -1380,20 +1566,60 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
             }
         }
 
-        // Generic texture additions:
+        auto parse_bntx_patch_entry = [&](const JsonVal& e, BntxTexturePatch& tp, bool allow_replace_only) -> bool {
+            if (!e.is_obj()) return false;
+            tp.new_name = e.str_or("name");
+            tp.clone_from_name = e.str_or("clone_from");
+            tp.replace = e.bool_or("replace", allow_replace_only || (!tp.new_name.empty() && tp.new_name == tp.clone_from_name));
+            std::string lin = e.str_or("linear");
+            if (lin == "rgba8" || lin == "rgba") tp.linear_format = BntxLinearFormat::kRgba8;
+            else if (lin == "bc7") tp.linear_format = BntxLinearFormat::kBc7;
+            tp.width = static_cast<int>(e.int_or("width", 0));
+            tp.height = static_cast<int>(e.int_or("height", 0));
+            tp.block_height_log2 = static_cast<int>(e.int_or("block_height_log2", -1));
+            std::string data = e.str_or("data");
+            if (!data.empty()) read_mod_res(m, data, tp.custom_swizzled_data);
+            if (allow_replace_only) {
+                return !tp.custom_swizzled_data.empty();
+            }
+            return !tp.new_name.empty() && (!tp.clone_from_name.empty() || tp.replace);
+        };
+
+        // Generic texture additions & in-place replacements in SARC+BNTX archives:
         // "bntx_patches": { "/Layout/Textures/Face.arc.zst": [
-        //      { "name": "FID_X", "clone_from": "FID_Y", "data": "<file in resources/, swizzled, same size as Y>" } ] }
+        //      { "name": "FID_X", "clone_from": "FID_Y", "data": "<file in resources/>",
+        //        "replace"?: true, "linear"?: "rgba8"|"bc7", "width"?: W, "height"?: H, "block_height_log2"?: N } ] }
         if (const auto* bp = m.manifest.get("bntx_patches"); bp && bp->is_obj()) {
-            for (const auto& [vpath, list] : bp->obj_val) {
-                if (!list.is_arr()) continue;
+            for (const auto& [vpath_raw, list] : bp->obj_val) {
+                if (!list.is_arr() || vpath_raw.empty()) continue;
+                std::string vpath = normalize_vpath(vpath_raw);
                 for (const auto& e : list.arr_val) {
                     BntxTexturePatch tp;
-                    tp.new_name = e.str_or("name");
-                    tp.clone_from_name = e.str_or("clone_from");
-                    std::string data = e.str_or("data");
-                    if (!data.empty()) read_mod_res(m, data, tp.custom_swizzled_data);
-                    if (!tp.new_name.empty() && !tp.clone_from_name.empty()) {
+                    if (parse_bntx_patch_entry(e, tp, false)) {
                         I.bntx_patches[vpath].push_back(std::move(tp));
+                    }
+                }
+            }
+        }
+
+        // Standalone BNTX (.bntx / .bntx.zst) pixel replacements:
+        // "bntx_replace": { "/Path/Tex.bntx.zst": [
+        //      { "name": "*" | "TexName", "data": "<file in resources/>", "linear"?: "rgba8"|"bc7", "width"?: W, "height"?: H } ] }
+        if (const auto* br = m.manifest.get("bntx_replace"); br && br->is_obj()) {
+            for (const auto& [vpath_raw, list] : br->obj_val) {
+                if (vpath_raw.empty()) continue;
+                std::string vpath = normalize_vpath(vpath_raw);
+                if (list.is_arr()) {
+                    for (const auto& e : list.arr_val) {
+                        BntxTexturePatch tp;
+                        if (parse_bntx_patch_entry(e, tp, true)) {
+                            I.bntx_replace[vpath].push_back(std::move(tp));
+                        }
+                    }
+                } else if (list.is_obj()) {
+                    BntxTexturePatch tp;
+                    if (parse_bntx_patch_entry(list, tp, true)) {
+                        I.bntx_replace[vpath].push_back(std::move(tp));
                     }
                 }
             }
@@ -1530,6 +1756,7 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
     if (!job_icon_patches.empty()) T.insert("/Layout/Textures/Icon_Job.arc.zst");
     if (!skill_icon_patches.empty()) T.insert("/Layout/Textures/Icon_Skill.arc.zst");
     for (const auto& kv : I.bntx_patches) T.insert(kv.first);
+    for (const auto& kv : I.bntx_replace) T.insert(kv.first);
     for (const auto& kv : I.file_aliases) T.insert(kv.first);
     for (const auto& kv : I.bntx_aliases) T.insert(kv.first);
     for (const auto& kv : I.voice_index_patches) T.insert(kv.first);
@@ -1549,6 +1776,89 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
     const auto& mods = I.mods;
     bool have = false;  // `out` holds this file's bytes so far (later stages build on earlier ones)
 
+    // Stage 0: materialize base bytes from file_aliases (up to depth 4 with cycle check),
+    // bntx_aliases, or zstd_deltas before any table/msbt/bntx/voice patch stage runs.
+    auto materialize_stage0 = [&](const std::string& target, std::vector<uint8_t>& dst) -> bool {
+        // 0a. file_aliases (bounded chain with cycle detection)
+        if (I.file_aliases.count(target) != 0) {
+            std::string cur = target;
+            std::set<std::string> visited;
+            visited.insert(cur);
+            for (int depth = 0; depth < 4; ++depth) {
+                auto fa = I.file_aliases.find(cur);
+                if (fa == I.file_aliases.end()) break;
+                if (!visited.insert(fa->second).second) {
+                    if (err) *err = "Cycle detected in file_aliases for " + target;
+                    return false;
+                }
+                cur = fa->second;
+            }
+            if (I.file_aliases.count(cur) != 0) {
+                if (err) *err = "file_aliases chain depth > 4 for " + target;
+                return false;
+            }
+            return read_base_file(cur, dst);
+        }
+        // 0b. standalone BNTX aliases (with optional in-memory texture renaming)
+        if (auto ba = I.bntx_aliases.find(target); ba != I.bntx_aliases.end()) {
+            std::vector<uint8_t> src_bytes, renamed;
+            if (read_base_file(ba->second.source, src_bytes) &&
+                rename_bntx_textures(src_bytes, ba->second.renames, renamed, err)) {
+                dst = std::move(renamed);
+                return true;
+            }
+            return false;
+        }
+        // 0c. zstd prefix-compressed deltas against a shared base file
+        if (auto zd = I.zstd_deltas.find(target); zd != I.zstd_deltas.end()) {
+            std::vector<uint8_t> base_bytes, delta_bytes;
+            if (!read_base_file(zd->second.base, base_bytes) || !read_base_file(zd->second.delta, delta_bytes)) {
+                return false;
+            }
+            std::vector<uint8_t> base_raw;
+            bool base_ok = true;
+            if (base_bytes.size() >= 4 && base_bytes[0] == 0x28 && base_bytes[1] == 0xB5 &&
+                base_bytes[2] == 0x2F && base_bytes[3] == 0xFD) {
+                base_ok = zstd_decompress(base_bytes.data(), base_bytes.size(), base_raw, err);
+            } else {
+                base_raw = std::move(base_bytes);
+            }
+            base_bytes.clear();
+            base_bytes.shrink_to_fit();
+            std::vector<uint8_t> target_raw;
+            if (!base_ok || !zstd_decompress_with_prefix(delta_bytes.data(), delta_bytes.size(), base_raw.data(),
+                                                          base_raw.size(), target_raw, err)) {
+                return false;
+            }
+            base_raw.clear();
+            base_raw.shrink_to_fit();
+            delta_bytes.clear();
+            delta_bytes.shrink_to_fit();
+            if (zd->second.recompress_zst) {
+                return zstd_compress(target_raw.data(), target_raw.size(), dst, 1, err);
+            }
+            dst = std::move(target_raw);
+            return true;
+        }
+        return false;
+    };
+
+    const bool has_stage0 = (I.file_aliases.count(vpath) != 0 || I.bntx_aliases.count(vpath) != 0 ||
+                             I.zstd_deltas.count(vpath) != 0);
+    if (has_stage0) {
+        if (materialize_stage0(vpath, out)) {
+            have = true;
+        }
+    }
+
+    auto resolve_input_bytes = [&](std::vector<uint8_t>& base) -> bool {
+        if (have) {
+            base = out;
+            return true;
+        }
+        return read_base_file(vpath, base);
+    };
+
     struct SkillRowRange {
         std::string mod_id;
         size_t start = 0;
@@ -1564,7 +1874,7 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
     if (vpath == "/GameData/Job.bin" && I.touches_job) {
         std::vector<uint8_t> base;
         std::vector<GameTable> sheets;
-        if (read_base_file(vpath, base) && GameTable::read_sheets(base, sheets, true, err) && !sheets.empty()) {
+        if (resolve_input_bytes(base) && GameTable::read_sheets(base, sheets, true, err) && !sheets.empty()) {
             for (const auto& m : mods) apply_class_manifest_to_job_table(sheets[0], m.manifest);
             out = GameTable::write_sheets(sheets);
             have = true;
@@ -1572,7 +1882,7 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
     } else if (vpath == "/GameData/Skill.bin" && I.touches_skill) {
         std::vector<uint8_t> base;
         std::vector<GameTable> sheets;
-        if (read_base_file(vpath, base) && GameTable::read_sheets(base, sheets, true, err) && !sheets.empty()) {
+        if (resolve_input_bytes(base) && GameTable::read_sheets(base, sheets, true, err) && !sheets.empty()) {
             if (track_skill_rows) {
                 skill_base_rows = sheets[0].rows.size();
                 skill_base_recorded = true;
@@ -1592,19 +1902,17 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
     } else if (vpath == "/GameData/AssetTable.bin" && I.touches_asset) {
         std::vector<uint8_t> base;
         std::vector<GameTable> sheets;
-        if (read_base_file(vpath, base) && GameTable::read_sheets(base, sheets, true, err) && sheets.size() >= 5) {
+        if (resolve_input_bytes(base) && GameTable::read_sheets(base, sheets, true, err) && sheets.size() >= 5) {
             for (const auto& m : mods) apply_class_manifest_to_asset_table(sheets, m.manifest);
             out = GameTable::write_sheets(sheets);
             have = true;
         }
     }
 
-    // 4. generic table patches (Item.bin, Person.bin, ...), on top of 1-3 when they share a file
+    // 4. generic table patches (Item.bin, Person.bin, ...), on top of Stage 0-3 when they share a file
     if (auto it = I.custom_table_patches.find(vpath); it != I.custom_table_patches.end()) {
         std::vector<uint8_t> base;
-        if (have) {
-            base = out;
-        } else if (!read_base_file(vpath, base)) {
+        if (!resolve_input_bytes(base)) {
             return false;
         }
         std::vector<GameTable> sheets;
@@ -1637,6 +1945,10 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
                              std::to_string(r.start) + ".." + std::to_string(r.start + r.count - 1) +
                              "] <- " + r.mod_id);
         }
+        if (skill_total_rows > 4096) {
+            notes->push_back("[WARN] Skill.bin rows (" + std::to_string(skill_total_rows) +
+                             ") exceed 12-bit limit (4096); widened skill-index patch required");
+        }
     }
 
     // 5. messages: /Msg/<lang>/<stem>.msbt.zst (Job/Skill names first, generic msbt_patches on top)
@@ -1656,7 +1968,7 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
             }
             if (fixed) {
                 std::vector<uint8_t> base, patched;
-                if (read_base_file(vpath, base) && patch_msbt_archive(base, *fixed, patched, err)) {
+                if (resolve_input_bytes(base) && patch_msbt_archive(base, *fixed, patched, err)) {
                     out = std::move(patched);
                     have = true;
                 }
@@ -1667,13 +1979,7 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
                     const std::map<std::string, MsbtAtrSpec>* atr =
                         atr_it != I.msbt_atr.end() ? &atr_it->second : nullptr;
                     std::vector<uint8_t> base, patched;
-                    bool base_ok = have;
-                    if (have) {
-                        base = out;
-                    } else {
-                        base_ok = read_base_file(vpath, base);
-                    }
-                    if (base_ok && patch_msbt_archive(base, lt->second, patched, err, atr)) {
+                    if (resolve_input_bytes(base) && patch_msbt_archive(base, lt->second, patched, err, atr)) {
                         out = std::move(patched);
                         have = true;
                     }
@@ -1691,84 +1997,27 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
     }
     if (!textures.empty()) {
         std::vector<uint8_t> base, patched;
-        if (read_base_file(vpath, base) && patch_sarc_bntx_archive(base, textures, patched, err)) {
+        if (resolve_input_bytes(base) && patch_sarc_bntx_archive(base, textures, patched, err)) {
             out = std::move(patched);
             have = true;
         }
     }
 
-    // 7. pass-through file aliases
-    if (!have) {
-        if (auto fa = I.file_aliases.find(vpath); fa != I.file_aliases.end()) {
-            std::vector<uint8_t> src_bytes;
-            if (read_base_file(fa->second, src_bytes)) {
-                out = std::move(src_bytes);
-                have = true;
-            }
-        }
-    }
-
-    // 8. standalone BNTX aliases (with optional in-memory texture renaming)
-    if (!have) {
-        if (auto ba = I.bntx_aliases.find(vpath); ba != I.bntx_aliases.end()) {
-            std::vector<uint8_t> src_bytes, renamed;
-            if (read_base_file(ba->second.source, src_bytes) &&
-                rename_bntx_textures(src_bytes, ba->second.renames, renamed, err)) {
-                out = std::move(renamed);
-                have = true;
-            }
+    // 6b. standalone BNTX (.bntx / .bntx.zst) pixel replacements
+    if (auto br = I.bntx_replace.find(vpath); br != I.bntx_replace.end()) {
+        std::vector<uint8_t> base, patched;
+        if (resolve_input_bytes(base) && patch_standalone_bntx(base, br->second, patched, err)) {
+            out = std::move(patched);
+            have = true;
         }
     }
 
     // 9. incremental voice/stream index patches
     if (auto vi = I.voice_index_patches.find(vpath); vi != I.voice_index_patches.end()) {
         std::vector<uint8_t> base, patched;
-        bool base_ok = have;
-        if (have) {
-            base = out;
-        } else {
-            base_ok = read_base_file(vpath, base);
-        }
-        if (base_ok && patch_voice_index_bytes(base, vi->second, patched, err)) {
+        if (resolve_input_bytes(base) && patch_voice_index_bytes(base, vi->second, patched, err)) {
             out = std::move(patched);
             have = true;
-        }
-    }
-
-    // 10. zstd prefix-compressed deltas against a shared base file
-    if (!have) {
-        if (auto zd = I.zstd_deltas.find(vpath); zd != I.zstd_deltas.end()) {
-            std::vector<uint8_t> base_bytes, delta_bytes;
-            if (read_base_file(zd->second.base, base_bytes) && read_base_file(zd->second.delta, delta_bytes)) {
-                std::vector<uint8_t> base_raw;
-                bool base_ok = true;
-                if (base_bytes.size() >= 4 && base_bytes[0] == 0x28 && base_bytes[1] == 0xB5 &&
-                    base_bytes[2] == 0x2F && base_bytes[3] == 0xFD) {
-                    base_ok = zstd_decompress(base_bytes.data(), base_bytes.size(), base_raw, err);
-                } else {
-                    base_raw = std::move(base_bytes);
-                }
-                base_bytes.clear();
-                base_bytes.shrink_to_fit();
-
-                std::vector<uint8_t> target_raw;
-                if (base_ok &&
-                    zstd_decompress_with_prefix(delta_bytes.data(), delta_bytes.size(), base_raw.data(),
-                                                base_raw.size(), target_raw, err)) {
-                    base_raw.clear();
-                    base_raw.shrink_to_fit();
-                    delta_bytes.clear();
-                    delta_bytes.shrink_to_fit();
-                    if (zd->second.recompress_zst) {
-                        if (zstd_compress(target_raw.data(), target_raw.size(), out, 1, err)) {
-                            have = true;
-                        }
-                    } else {
-                        out = std::move(target_raw);
-                        have = true;
-                    }
-                }
-            }
         }
     }
     return have;

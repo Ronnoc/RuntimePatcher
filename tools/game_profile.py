@@ -33,7 +33,7 @@ def _hex(v):
     return int(v, 0) if isinstance(v, str) else int(v)
 
 
-MAX_STATIC_MID_HOOKS = 128   # static IPS mode: number of fefw_mid_<k> entry points in the runtime
+MAX_STATIC_MID_HOOKS = 144   # static IPS mode: number of fefw_mid_<k> entry points in the runtime
 
 
 def load_hooks(path):

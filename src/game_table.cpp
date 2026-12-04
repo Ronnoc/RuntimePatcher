@@ -546,8 +546,37 @@ TableRow& GameTable::append_row(const std::string& key, const TableRow* proto) {
     return rows[pos];
 }
 
-TableRow* GameTable::insert_group_row(const std::string& group_key, const TableRow* proto) {
-    if (!grouped) return nullptr;
+TableRow GameTable::make_blank_row() const {
+    TableRow r;
+    r.values.reserve(fields.size());
+    for (const auto& f : fields) {
+        if (f.is_2d()) {
+            r.values.push_back(TableValue::make_array2d({}));
+        } else if (f.is_array()) {
+            r.values.push_back(TableValue::make_array1d({}));
+        } else {
+            r.values.push_back(TableValue::make_null());
+        }
+    }
+    return r;
+}
+
+int GameTable::ensure_group(const std::string& group_key) {
+    if (!grouped || group_key.empty()) return -1;
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (groups[i].key == group_key) return static_cast<int>(i);
+    }
+    TableGroup ng;
+    ng.key = group_key;
+    ng.index = groups.empty() ? 0 : groups.back().index + 1;
+    ng.count = 0;
+    ng.line = groups.empty() ? 0 : groups.back().line;
+    groups.push_back(std::move(ng));
+    return static_cast<int>(groups.size() - 1);
+}
+
+TableRow* GameTable::insert_group_row(const std::string& group_key, const TableRow* proto, bool create_if_missing) {
+    if (!grouped || group_key.empty()) return nullptr;
     size_t g = groups.size();
     for (size_t i = 0; i < groups.size(); ++i) {
         if (groups[i].key == group_key) {
@@ -555,17 +584,17 @@ TableRow* GameTable::insert_group_row(const std::string& group_key, const TableR
             break;
         }
     }
-    if (g == groups.size()) return nullptr;
+    if (g == groups.size()) {
+        if (!create_if_missing) return nullptr;
+        int created = ensure_group(group_key);
+        if (created < 0) return nullptr;
+        g = static_cast<size_t>(created);
+    }
     // rows are stored group after group; find the insertion point (end of group g)
     size_t pos = 0;
     for (size_t i = 0; i <= g; ++i) pos += static_cast<size_t>(groups[i].count);
     if (pos > rows.size()) return nullptr;
-    TableRow nr;
-    if (proto) {
-        nr = *proto;
-    } else {
-        nr.values.resize(fields.size(), TableValue::make_null());
-    }
+    TableRow nr = proto ? *proto : make_blank_row();
     nr.key = group_key;
     nr.group = group_key;
     nr.header_count = 1;
@@ -573,6 +602,72 @@ TableRow* GameTable::insert_group_row(const std::string& group_key, const TableR
     rows.insert(rows.begin() + static_cast<std::ptrdiff_t>(pos), std::move(nr));
     renumber_group(g);
     return &rows[pos];
+}
+
+bool GameTable::delete_row_by_key(const std::string& key) {
+    if (grouped || key.empty()) return false;
+    int idx = find_row_index(key);
+    if (idx < 0) return false;
+    size_t start = static_cast<size_t>(idx);
+    size_t end = start + 1;
+    // Remove immediately following keyless continuation rows belonging to this keyed entry so
+    // renumber_inline() never orphans them onto the previous key.
+    while (end < rows.size() && rows[end].key.empty()) ++end;
+    rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(start),
+               rows.begin() + static_cast<std::ptrdiff_t>(end));
+    renumber_inline();
+    return true;
+}
+
+int GameTable::delete_rows_where(size_t col_idx, const std::string& value_str) {
+    if (grouped || col_idx >= fields.size()) return 0;
+    int deleted = 0;
+    size_t i = 0;
+    while (i < rows.size()) {
+        if (col_idx < rows[i].values.size() && rows[i].values[col_idx].to_string() == value_str) {
+            size_t end = i + 1;
+            if (!rows[i].key.empty()) {
+                while (end < rows.size() && rows[end].key.empty()) ++end;
+            }
+            rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(i),
+                       rows.begin() + static_cast<std::ptrdiff_t>(end));
+            ++deleted;
+        } else {
+            ++i;
+        }
+    }
+    if (deleted > 0) renumber_inline();
+    return deleted;
+}
+
+int GameTable::delete_group_rows_where(const std::string& group_key, size_t col_idx, const std::string& value_str) {
+    if (!grouped || group_key.empty() || col_idx >= fields.size()) return 0;
+    size_t g = groups.size();
+    for (size_t i = 0; i < groups.size(); ++i) {
+        if (groups[i].key == group_key) {
+            g = i;
+            break;
+        }
+    }
+    if (g == groups.size()) return 0;
+    size_t start = 0;
+    for (size_t i = 0; i < g; ++i) start += static_cast<size_t>(groups[i].count);
+    size_t count = static_cast<size_t>(groups[g].count);
+    if (start + count > rows.size()) return 0;
+    int deleted = 0;
+    size_t i = start;
+    size_t end = start + count;
+    while (i < end) {
+        if (col_idx < rows[i].values.size() && rows[i].values[col_idx].to_string() == value_str) {
+            rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(i));
+            --end;
+            ++deleted;
+        } else {
+            ++i;
+        }
+    }
+    if (deleted > 0) renumber_group(g);
+    return deleted;
 }
 
 bool GameTable::set_group_rows(const std::string& group_key, std::vector<TableRow> new_rows) {
@@ -923,7 +1018,7 @@ private:
         }
         size_t next = 0;
         for (size_t i = 0; i < t_.groups.size(); ++i) {
-            e_.link(headers[i] + 32, e_.here());
+            if (t_.groups[i].count > 0) e_.link(headers[i] + 32, e_.here());
             for (int j = 0; j < t_.groups[i].count && next < t_.rows.size(); ++j) {
                 const TableRow& r = t_.rows[next++];
                 record(r, !r.key.empty() && !headerless_);

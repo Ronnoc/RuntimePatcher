@@ -9,10 +9,21 @@
 
 namespace fefw_foundation {
 
+enum class BntxLinearFormat : uint8_t {
+    kNone = 0,
+    kRgba8 = 1,
+    kBc7 = 2,
+};
+
 struct BntxTexturePatch {
     std::string new_name;
     std::string clone_from_name;
-    std::vector<uint8_t> custom_swizzled_data;  // empty = keep cloned texture's pixel data
+    std::vector<uint8_t> custom_swizzled_data;  // empty = keep cloned texture's pixel data (or linear input when linear_format != kNone)
+    bool replace = false;                       // allow in-place replacement of existing texture without clone_from_name
+    BntxLinearFormat linear_format = BntxLinearFormat::kNone;
+    int width = 0;                              // required when linear_format != kNone (or overrides texture width)
+    int height = 0;                             // required when linear_format != kNone (or overrides texture height)
+    int block_height_log2 = -1;                 // -1 = inherit target's texture_layout & 7
 };
 
 // Swizzles linear 32-bit RGBA pixels (width x height x 4 bytes) into Switch 2 Morton tiled layout
@@ -45,6 +56,14 @@ bool rename_bntx_textures(const std::vector<uint8_t>& input_bntx_or_zst,
                           const std::map<std::string, std::string>& renames,
                           std::vector<uint8_t>& output_bntx_or_zst,
                           std::string* err = nullptr);
+
+// Replaces or injects textures inside a standalone BNTX container (raw BNTX or zstd-compressed .bntx.zst).
+// Supports wildcard "*" / "" for single-texture BNTX replacement, linear RGBA8/BC7 auto-swizzle, and
+// single-mip metadata updates (num_mips = 1, mip_offsets = {0}). Preserves zstd compression.
+bool patch_standalone_bntx(const std::vector<uint8_t>& input_bntx_or_zst,
+                           const std::vector<BntxTexturePatch>& patches,
+                           std::vector<uint8_t>& output_bntx_or_zst,
+                           std::string* err = nullptr);
 
 // Inspects a standalone BNTX container (raw BNTX or zstd-compressed .bntx.zst) and returns its texture names.
 bool list_bntx_textures(const std::vector<uint8_t>& input_bntx_or_zst,

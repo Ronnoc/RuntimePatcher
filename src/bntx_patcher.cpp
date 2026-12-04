@@ -762,11 +762,20 @@ std::vector<uint8_t> serialize_bntx_raw(ParsedBntx& doc) {
 }  // namespace
 
 std::vector<uint8_t> swizzle_rgba_switch2(const uint8_t* linear_rgba, int width, int height, int block_height_log2) {
-    int bpp = 4;
-    std::vector<uint8_t> swizzled(static_cast<size_t>(width * height * bpp), 0);
+    if (!linear_rgba || width <= 0 || height <= 0) return {};
+    int bh = std::max(0, std::min(block_height_log2, 5));
+    const int bpp = 4;
+    const int row_bytes = width * bpp;
+    const int block_rows = 8 << bh;
+    const int block_bytes = 512 << bh;
+    const int blocks_across = (row_bytes + 63) / 64;
+    const int blocks_down = (height + block_rows - 1) / block_rows;
+    const size_t total_size = static_cast<size_t>(blocks_across) * static_cast<size_t>(blocks_down) *
+                              static_cast<size_t>(block_bytes);
+    std::vector<uint8_t> swizzled(total_size, 0);
     for (int y = 0; y < height; y++) {
         for (int x = 0; x < width; x++) {
-            int addr = block_linear_offset(x * bpp, y, width * bpp, block_height_log2);
+            int addr = block_linear_offset(x * bpp, y, row_bytes, bh);
             int src_off = (y * width + x) * bpp;
             if (addr >= 0 && static_cast<size_t>(addr + bpp) <= swizzled.size()) {
                 std::memcpy(swizzled.data() + addr, linear_rgba + src_off, static_cast<size_t>(bpp));
@@ -777,63 +786,104 @@ std::vector<uint8_t> swizzle_rgba_switch2(const uint8_t* linear_rgba, int width,
 }
 
 std::vector<uint8_t> swizzle_bc7_switch2(const uint8_t* linear_bc7, int width, int height, int block_height_log2) {
-    int bw = (width + 3) / 4;
-    int bh = (height + 3) / 4;
-    int max_addr = 0;
+    if (!linear_bc7 || width <= 0 || height <= 0) return {};
+    int bh_log2 = std::max(0, std::min(block_height_log2, 5));
+    const int bw = (width + 3) / 4;
+    const int bh = (height + 3) / 4;
+    const int row_bytes = bw * 16;
+    const int block_rows = 8 << bh_log2;
+    const int block_bytes = 512 << bh_log2;
+    const int blocks_across = (row_bytes + 63) / 64;
+    const int blocks_down = (bh + block_rows - 1) / block_rows;
+    const size_t total_size = static_cast<size_t>(blocks_across) * static_cast<size_t>(blocks_down) *
+                              static_cast<size_t>(block_bytes);
+    std::vector<uint8_t> swizzled(total_size, 0);
     for (int by = 0; by < bh; by++) {
         for (int bx = 0; bx < bw; bx++) {
-            int addr = block_linear_offset(bx * 16, by, bw * 16, block_height_log2);
-            if (addr + 16 > max_addr) max_addr = addr + 16;
-        }
-    }
-    size_t buf_size = static_cast<size_t>(round_up(max_addr, 512));
-    std::vector<uint8_t> swizzled(buf_size, 0);
-    for (int by = 0; by < bh; by++) {
-        for (int bx = 0; bx < bw; bx++) {
-            int off = block_linear_offset(bx * 16, by, bw * 16, block_height_log2);
+            int off = block_linear_offset(bx * 16, by, row_bytes, bh_log2);
             int src_off = (by * bw + bx) * 16;
-            std::memcpy(swizzled.data() + off, linear_bc7 + src_off, 16);
+            if (off >= 0 && static_cast<size_t>(off + 16) <= swizzled.size()) {
+                std::memcpy(swizzled.data() + off, linear_bc7 + src_off, 16);
+            }
         }
     }
     return swizzled;
 }
 
-bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
-                             const std::vector<BntxTexturePatch>& patches,
-                             std::vector<uint8_t>& output_arc_zst,
-                             std::string* err) {
-    if (patches.empty()) {
-        output_arc_zst = input_arc_zst;
-        return true;
-    }
+namespace {
 
-    std::vector<uint8_t> arc_data;
-    if (!zstd_decompress(input_arc_zst.data(), input_arc_zst.size(), arc_data, err)) return false;
-    if (arc_data.size() < 0x20 || std::memcmp(arc_data.data(), "SARC", 4) != 0) {
-        if (err) *err = "Invalid SARC header in .arc.zst";
-        return false;
-    }
-    uint32_t data_offset = u32_le(arc_data.data() + 0x0C);
-    if (data_offset >= arc_data.size()) {
-        if (err) *err = "Invalid SARC data_offset";
-        return false;
-    }
+bool apply_pixel_payload(BntxTexture& target, const BntxTexturePatch& patch, std::string* err) {
+    if (patch.custom_swizzled_data.empty()) return true;
 
-    ParsedBntx doc;
-    if (!parse_bntx_raw(arc_data.data() + data_offset, arc_data.size() - data_offset, doc, err)) {
-        return false;
-    }
-
-    // Apply all texture patches (clone / update)
-    for (const auto& patch : patches) {
-        auto it_existing = std::find_if(doc.textures.begin(), doc.textures.end(),
-                                        [&](const BntxTexture& t) { return t.name == patch.new_name; });
-        if (it_existing != doc.textures.end()) {
-            if (!patch.custom_swizzled_data.empty()) {
-                it_existing->data = patch.custom_swizzled_data;
-                it_existing->image_size = static_cast<uint32_t>(patch.custom_swizzled_data.size());
+    int bh_log2 = (patch.block_height_log2 >= 0) ? (patch.block_height_log2 & 7)
+                                                 : static_cast<int>(target.texture_layout & 7u);
+    if (patch.linear_format != BntxLinearFormat::kNone) {
+        int w = (patch.width > 0) ? patch.width : target.width;
+        int h = (patch.height > 0) ? patch.height : target.height;
+        if (w <= 0 || h <= 0 || w > 16384 || h > 16384) {
+            if (err) *err = "Invalid linear texture dimensions for '" + target.name + "'";
+            return false;
+        }
+        std::vector<uint8_t> swizzled;
+        if (patch.linear_format == BntxLinearFormat::kRgba8) {
+            size_t expected = static_cast<size_t>(w) * static_cast<size_t>(h) * 4u;
+            if (patch.custom_swizzled_data.size() != expected) {
+                if (err) *err = "RGBA8 linear byte size mismatch for '" + target.name + "'";
+                return false;
             }
+            swizzled = swizzle_rgba_switch2(patch.custom_swizzled_data.data(), w, h, bh_log2);
+            if ((target.format >> 8) != 0x0Bu) target.format = 0x0B01u;
+        } else {
+            size_t bw = static_cast<size_t>((w + 3) / 4);
+            size_t bh = static_cast<size_t>((h + 3) / 4);
+            size_t expected = bw * bh * 16u;
+            if (patch.custom_swizzled_data.size() != expected) {
+                if (err) *err = "BC7 linear byte size mismatch for '" + target.name + "'";
+                return false;
+            }
+            swizzled = swizzle_bc7_switch2(patch.custom_swizzled_data.data(), w, h, bh_log2);
+            if ((target.format >> 8) != 0x20u) target.format = 0x2001u;
+        }
+        target.width = w;
+        target.height = h;
+        target.texture_layout = (target.texture_layout & ~7u) | static_cast<uint32_t>(bh_log2 & 7);
+        target.data = std::move(swizzled);
+    } else {
+        if (patch.width > 0) target.width = patch.width;
+        if (patch.height > 0) target.height = patch.height;
+        if (patch.block_height_log2 >= 0) {
+            target.texture_layout = (target.texture_layout & ~7u) | static_cast<uint32_t>(bh_log2 & 7);
+        }
+        target.data = patch.custom_swizzled_data;
+    }
+
+    // Replacing a texture's pixel buffer with single-mip data must collapse multi-mip metadata so
+    // mip_offsets[1..N-1] never point past the new image buffer on GPU.
+    target.num_mips = 1;
+    target.mip_offsets.assign(1, 0);
+    target.image_size = static_cast<uint32_t>(target.data.size());
+    return true;
+}
+
+bool apply_texture_patches_to_doc(ParsedBntx& doc,
+                                  const std::vector<BntxTexturePatch>& patches,
+                                  std::string* err) {
+    for (const auto& patch : patches) {
+        auto it_existing = doc.textures.end();
+        if ((patch.new_name == "*" || patch.new_name.empty()) && doc.textures.size() == 1) {
+            it_existing = doc.textures.begin();
+        } else if (!patch.new_name.empty()) {
+            it_existing = std::find_if(doc.textures.begin(), doc.textures.end(),
+                                       [&](const BntxTexture& t) { return t.name == patch.new_name; });
+        }
+        if (it_existing != doc.textures.end()) {
+            if (!apply_pixel_payload(*it_existing, patch, err)) return false;
             continue;
+        }
+
+        if (patch.clone_from_name.empty()) {
+            if (err) *err = "Target texture '" + patch.new_name + "' not found for replacement";
+            return false;
         }
 
         auto it_src = std::find_if(doc.textures.begin(), doc.textures.end(),
@@ -847,15 +897,202 @@ bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
         doc.str_entries.push_back({0, patch.new_name});
         cloned.name_idx = static_cast<int>(doc.str_entries.size()) - 1;
         cloned.name = patch.new_name;
-        if (!patch.custom_swizzled_data.empty()) {
-            cloned.data = patch.custom_swizzled_data;
-            cloned.image_size = static_cast<uint32_t>(patch.custom_swizzled_data.size());
-        }
+        if (!apply_pixel_payload(cloned, patch, err)) return false;
         doc.textures.push_back(std::move(cloned));
+    }
+    return true;
+}
+
+struct SarcEntryView {
+    uint32_t name_hash = 0;
+    uint32_t file_attrs = 0;
+    std::string name;
+    std::vector<uint8_t> bytes;
+};
+
+bool parse_sarc_entries(const std::vector<uint8_t>& arc_data,
+                        uint32_t& out_hash_key,
+                        std::vector<uint8_t>& out_sfnt_tail,
+                        std::vector<SarcEntryView>& out_entries,
+                        int& out_bntx_index,
+                        std::string* err) {
+    out_entries.clear();
+    out_bntx_index = -1;
+    if (arc_data.size() < 0x28 || std::memcmp(arc_data.data(), "SARC", 4) != 0) {
+        if (err) *err = "Invalid SARC header in .arc.zst";
+        return false;
+    }
+    uint16_t header_len = u16_le(arc_data.data() + 0x04);
+    uint16_t bom = u16_le(arc_data.data() + 0x06);
+    uint32_t data_offset = u32_le(arc_data.data() + 0x0C);
+    if (bom != 0xFEFFu || header_len < 0x14 || data_offset > arc_data.size()) {
+        if (err) *err = "Unsupported SARC header";
+        return false;
+    }
+    size_t sfat_off = header_len;
+    if (sfat_off + 0x0C > data_offset || std::memcmp(arc_data.data() + sfat_off, "SFAT", 4) != 0) {
+        if (err) *err = "Missing SFAT section in SARC";
+        return false;
+    }
+    uint16_t sfat_hdr_len = u16_le(arc_data.data() + sfat_off + 0x04);
+    uint16_t node_count = u16_le(arc_data.data() + sfat_off + 0x06);
+    out_hash_key = u32_le(arc_data.data() + sfat_off + 0x08);
+    size_t nodes_off = sfat_off + sfat_hdr_len;
+    size_t sfnt_off = nodes_off + static_cast<size_t>(node_count) * 0x10u;
+    if (sfnt_off + 0x08 > data_offset || std::memcmp(arc_data.data() + sfnt_off, "SFNT", 4) != 0) {
+        if (err) *err = "Missing SFNT section in SARC";
+        return false;
+    }
+    uint16_t sfnt_hdr_len = u16_le(arc_data.data() + sfnt_off + 0x04);
+    size_t sfnt_names_off = sfnt_off + sfnt_hdr_len;
+    if (sfnt_names_off > data_offset) {
+        if (err) *err = "Invalid SFNT bounds in SARC";
+        return false;
+    }
+    out_sfnt_tail.assign(arc_data.begin() + static_cast<std::ptrdiff_t>(sfnt_names_off),
+                         arc_data.begin() + static_cast<std::ptrdiff_t>(data_offset));
+
+    int first_bntx_idx = -1;
+    int bntx_count = 0;
+    for (uint16_t i = 0; i < node_count; ++i) {
+        size_t n_off = nodes_off + static_cast<size_t>(i) * 0x10u;
+        SarcEntryView ev;
+        ev.name_hash = u32_le(arc_data.data() + n_off + 0x00);
+        ev.file_attrs = u32_le(arc_data.data() + n_off + 0x04);
+        uint32_t begin = u32_le(arc_data.data() + n_off + 0x08);
+        uint32_t end = u32_le(arc_data.data() + n_off + 0x0C);
+        if (begin > end || static_cast<size_t>(data_offset) + end > arc_data.size()) {
+            if (err) *err = "SARC entry out of bounds";
+            return false;
+        }
+        ev.bytes.assign(arc_data.begin() + static_cast<std::ptrdiff_t>(data_offset + begin),
+                        arc_data.begin() + static_cast<std::ptrdiff_t>(data_offset + end));
+        if ((ev.file_attrs & 0x01000000u) != 0) {
+            size_t name_off = static_cast<size_t>(ev.file_attrs & 0x00FFFFFFu) * 4u;
+            if (name_off < out_sfnt_tail.size()) {
+                const char* s = reinterpret_cast<const char*>(out_sfnt_tail.data() + name_off);
+                size_t max_len = out_sfnt_tail.size() - name_off;
+                size_t slen = 0;
+                while (slen < max_len && s[slen] != '\0') ++slen;
+                ev.name.assign(s, slen);
+            }
+        }
+        bool is_bntx = (ev.bytes.size() >= 8 && std::memcmp(ev.bytes.data(), "BNTX\0\0\0\0", 8) == 0);
+        if (ev.name == "timg/__Combined.bntx" && is_bntx) {
+            out_bntx_index = static_cast<int>(i);
+        }
+        if (is_bntx) {
+            if (first_bntx_idx < 0) first_bntx_idx = static_cast<int>(i);
+            ++bntx_count;
+        }
+        out_entries.push_back(std::move(ev));
+    }
+    if (out_bntx_index < 0 && bntx_count == 1) {
+        out_bntx_index = first_bntx_idx;
+    }
+    if (out_bntx_index < 0) {
+        if (err) *err = "No BNTX entry found in SARC archive";
+        return false;
+    }
+    return true;
+}
+
+std::vector<uint8_t> rebuild_sarc_preserving_entries(uint32_t hash_key,
+                                                     const std::vector<uint8_t>& sfnt_tail,
+                                                     const std::vector<SarcEntryView>& entries,
+                                                     int bntx_index) {
+    // Trim trailing zero padding from sfnt_tail so header stays compact before 0x1000 alignment.
+    size_t trimmed_sfnt = sfnt_tail.size();
+    while (trimmed_sfnt > 0 && sfnt_tail[trimmed_sfnt - 1] == 0) --trimmed_sfnt;
+    if (trimmed_sfnt < sfnt_tail.size()) ++trimmed_sfnt;  // keep terminating NUL
+
+    size_t header_end = 0x14 + 0x0C + entries.size() * 0x10u + 0x08 + trimmed_sfnt;
+    uint32_t data_offset = static_cast<uint32_t>(round_up(static_cast<int64_t>(header_end), 0x1000));
+    if (data_offset < 0x1000u) data_offset = 0x1000u;
+
+    std::vector<std::pair<uint32_t, uint32_t>> ranges(entries.size());
+    std::vector<uint8_t> data_blob;
+    for (size_t i = 0; i < entries.size(); ++i) {
+        int64_t align = (static_cast<int>(i) == bntx_index) ? 0x1000 : 0x100;
+        size_t aligned = static_cast<size_t>(round_up(static_cast<int64_t>(data_blob.size()), align));
+        if (aligned > data_blob.size()) data_blob.resize(aligned, 0);
+        uint32_t begin = static_cast<uint32_t>(data_blob.size());
+        data_blob.insert(data_blob.end(), entries[i].bytes.begin(), entries[i].bytes.end());
+        uint32_t end = static_cast<uint32_t>(data_blob.size());
+        ranges[i] = {begin, end};
+    }
+
+    uint32_t file_size = data_offset + static_cast<uint32_t>(data_blob.size());
+    std::vector<uint8_t> out;
+    out.reserve(file_size);
+    out.insert(out.end(), {'S', 'A', 'R', 'C'});
+    put_u16(out, 0x14);
+    put_u16(out, 0xFEFF);
+    put_u32(out, file_size);
+    put_u32(out, data_offset);
+    put_u16(out, 0x0100);
+    put_u16(out, 0x0000);
+
+    out.insert(out.end(), {'S', 'F', 'A', 'T'});
+    put_u16(out, 0x0C);
+    put_u16(out, static_cast<uint16_t>(entries.size()));
+    put_u32(out, hash_key);
+    for (size_t i = 0; i < entries.size(); ++i) {
+        put_u32(out, entries[i].name_hash);
+        put_u32(out, entries[i].file_attrs);
+        put_u32(out, ranges[i].first);
+        put_u32(out, ranges[i].second);
+    }
+
+    out.insert(out.end(), {'S', 'F', 'N', 'T'});
+    put_u16(out, 0x08);
+    put_u16(out, 0x00);
+    out.insert(out.end(), sfnt_tail.begin(), sfnt_tail.begin() + static_cast<std::ptrdiff_t>(trimmed_sfnt));
+    if (out.size() < data_offset) out.resize(data_offset, 0);
+    out.insert(out.end(), data_blob.begin(), data_blob.end());
+    return out;
+}
+
+}  // namespace
+
+bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
+                             const std::vector<BntxTexturePatch>& patches,
+                             std::vector<uint8_t>& output_arc_zst,
+                             std::string* err) {
+    if (patches.empty()) {
+        output_arc_zst = input_arc_zst;
+        return true;
+    }
+
+    std::vector<uint8_t> arc_data;
+    if (!zstd_decompress(input_arc_zst.data(), input_arc_zst.size(), arc_data, err)) return false;
+
+    uint32_t hash_key = 0x65;
+    std::vector<uint8_t> sfnt_tail;
+    std::vector<SarcEntryView> entries;
+    int bntx_idx = -1;
+    if (!parse_sarc_entries(arc_data, hash_key, sfnt_tail, entries, bntx_idx, err)) {
+        return false;
+    }
+
+    ParsedBntx doc;
+    const auto& bntx_in = entries[static_cast<size_t>(bntx_idx)].bytes;
+    if (!parse_bntx_raw(bntx_in.data(), bntx_in.size(), doc, err)) {
+        return false;
+    }
+
+    if (!apply_texture_patches_to_doc(doc, patches, err)) {
+        return false;
     }
 
     std::vector<uint8_t> final_bntx = serialize_bntx_raw(doc);
-    std::vector<uint8_t> new_sarc = build_sarc(final_bntx);
+    std::vector<uint8_t> new_sarc;
+    if (entries.size() == 1 && entries[0].name == "timg/__Combined.bntx") {
+        new_sarc = build_sarc(final_bntx);
+    } else {
+        entries[static_cast<size_t>(bntx_idx)].bytes = std::move(final_bntx);
+        new_sarc = rebuild_sarc_preserving_entries(hash_key, sfnt_tail, entries, bntx_idx);
+    }
     return zstd_compress(new_sarc.data(), new_sarc.size(), output_arc_zst, 3, err);
 }
 
@@ -865,13 +1102,44 @@ bool list_sarc_bntx_textures(const std::vector<uint8_t>& input_arc_zst,
     out_texture_names.clear();
     std::vector<uint8_t> arc_data;
     if (!zstd_decompress(input_arc_zst.data(), input_arc_zst.size(), arc_data, err)) return false;
-    if (arc_data.size() < 0x20 || std::memcmp(arc_data.data(), "SARC", 4) != 0) return false;
-    uint32_t data_offset = u32_le(arc_data.data() + 0x0C);
-    if (data_offset >= arc_data.size()) return false;
+    uint32_t hash_key = 0x65;
+    std::vector<uint8_t> sfnt_tail;
+    std::vector<SarcEntryView> entries;
+    int bntx_idx = -1;
+    if (!parse_sarc_entries(arc_data, hash_key, sfnt_tail, entries, bntx_idx, err)) return false;
 
     ParsedBntx doc;
-    if (!parse_bntx_raw(arc_data.data() + data_offset, arc_data.size() - data_offset, doc, err)) return false;
+    const auto& bntx_in = entries[static_cast<size_t>(bntx_idx)].bytes;
+    if (!parse_bntx_raw(bntx_in.data(), bntx_in.size(), doc, err)) return false;
     for (const auto& t : doc.textures) out_texture_names.push_back(t.name);
+    return true;
+}
+
+bool patch_standalone_bntx(const std::vector<uint8_t>& input_bntx_or_zst,
+                           const std::vector<BntxTexturePatch>& patches,
+                           std::vector<uint8_t>& output_bntx_or_zst,
+                           std::string* err) {
+    if (patches.empty()) {
+        output_bntx_or_zst = input_bntx_or_zst;
+        return true;
+    }
+    const bool compressed = is_zstd_magic(input_bntx_or_zst);
+    std::vector<uint8_t> raw;
+    const uint8_t* bntx_ptr = input_bntx_or_zst.data();
+    size_t bntx_len = input_bntx_or_zst.size();
+    if (compressed) {
+        if (!zstd_decompress(input_bntx_or_zst.data(), input_bntx_or_zst.size(), raw, err)) return false;
+        bntx_ptr = raw.data();
+        bntx_len = raw.size();
+    }
+    ParsedBntx doc;
+    if (!parse_bntx_raw(bntx_ptr, bntx_len, doc, err)) return false;
+    if (!apply_texture_patches_to_doc(doc, patches, err)) return false;
+    std::vector<uint8_t> final_bntx = serialize_bntx_raw(doc);
+    if (compressed) {
+        return zstd_compress(final_bntx.data(), final_bntx.size(), output_bntx_or_zst, 1, err);
+    }
+    output_bntx_or_zst = std::move(final_bntx);
     return true;
 }
 

@@ -39,7 +39,7 @@ or `"0x..."` strings; keys starting with `_` and `note` fields are ignored.
 }
 ```
 
-- `mid_hooks` (at most 128 in static IPS mode, bounded by `.text` tail cave; unlimited in Switch dynamic mode and PC):
+- `mid_hooks` (at most 144 in static IPS mode, bounded by `.text` tail cave; unlimited in Switch dynamic mode and PC):
   `name` is any identifier; `va` is the `main`-relative offset of one instruction,
   `insn` its original encoding. The build checks `insn` against your `main` and rejects PC-relative instructions.
   At the site, the instruction is replaced by a jump into the runtime, which calls every callback registered for

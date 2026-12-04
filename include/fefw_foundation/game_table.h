@@ -145,6 +145,9 @@ public:
     const TableRow* find_row(const std::string& key) const;
     int find_row_index(const std::string& key) const;
 
+    // Builds a clean field-typed blank row (Array2D -> [], Array1D -> [], scalar -> null).
+    TableRow make_blank_row() const;
+
     // Appends or updates a keyed row in an inline (non-grouped) sheet.
     // Always appends new keys at the end of `rows` so existing row indices [0..N-1] never shift!
     TableRow& upsert_keyed_row(const std::string& key, const std::string& clone_from_key);
@@ -153,9 +156,24 @@ public:
     // supplies the initial values; otherwise every column starts null.
     TableRow& append_row(const std::string& key, const TableRow* proto);
 
+    // Grouped sheets: ensures `group_key` exists (creating an empty group at the end if missing) and returns
+    // its index in `groups`, or -1 on an inline sheet.
+    int ensure_group(const std::string& group_key);
+
     // Grouped sheets (HubDispos ...): inserts a row after the last row of group `group_key` and bumps the group's
-    // count. `proto` (optional) supplies initial values. Returns nullptr when the group does not exist.
-    TableRow* insert_group_row(const std::string& group_key, const TableRow* proto);
+    // count. `proto` (optional) supplies initial values; otherwise a field-typed blank row is used.
+    // Returns nullptr when the group does not exist unless `create_if_missing` is true.
+    TableRow* insert_group_row(const std::string& group_key, const TableRow* proto, bool create_if_missing = false);
+
+    // Deletes a keyed row (and any immediately following keyless continuation rows belonging to it) in an inline sheet.
+    // WARNING: Never use on positional-index tables whose row indices are referenced externally.
+    bool delete_row_by_key(const std::string& key);
+
+    // Deletes all inline rows whose column `col_idx` matches `value_str` (plus trailing keyless continuation rows).
+    int delete_rows_where(size_t col_idx, const std::string& value_str);
+
+    // Deletes all sub-rows in grouped sheet `group_key` whose column `col_idx` matches `value_str`.
+    int delete_group_rows_where(const std::string& group_key, size_t col_idx, const std::string& value_str);
 
     // Grouped sheets: replaces every row of group `group_key` with `new_rows` (rows' key/group are set here),
     // appending the group at the end when it does not exist yet. Returns false on an inline sheet.
