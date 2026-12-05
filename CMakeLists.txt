@@ -15,6 +15,18 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+option(FEFW_BUILD_NXMOD_DLL "Build fefw_runtime_patcher (code-mod DLL)" ON)
+option(FEFW_REQUIRE_PORTABLE_X64 "Check the Windows code-mod build for CPU-specific compiler flags" ON)
+if(WIN32 AND FEFW_BUILD_NXMOD_DLL AND FEFW_REQUIRE_PORTABLE_X64)
+    # Check the effective flags in each translation unit, including the bundled zstd C sources.
+    set(_fefw_cpu_check "${CMAKE_CURRENT_SOURCE_DIR}/dll/check_x64_baseline.h")
+    if(MSVC)
+        add_compile_options("/FI${_fefw_cpu_check}")
+    else()
+        add_compile_options("SHELL:-include \"${_fefw_cpu_check}\"")
+    endif()
+endif()
+
 add_library(fefw_class_foundation STATIC
     src/game_table.cpp
     src/msbt_patcher.cpp
@@ -71,7 +83,6 @@ if(FEFW_BUILD_TOOLS)
 endif()
 
 # Code-mod DLL for PC recompilation runtimes (mods/<name>/exefs/*.dll, see dll/nxmod_abi.h)
-option(FEFW_BUILD_NXMOD_DLL "Build fefw_runtime_patcher (code-mod DLL)" ON)
 if(FEFW_BUILD_NXMOD_DLL)
     add_library(fefw_runtime_patcher SHARED dll/nxmod_runtime_patcher.cpp)
     target_link_libraries(fefw_runtime_patcher PRIVATE fefw_class_foundation)

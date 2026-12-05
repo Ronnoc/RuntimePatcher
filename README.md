@@ -103,8 +103,18 @@ On PC runtimes that load code mods as DLLs from a mod's `exefs/` folder (exports
 interface version 3 or later), the data overlay runs as `fefw_runtime_patcher.dll` instead of the NRO loader:
 
 ```
-cmake -S . -B build/host && cmake --build build/host --config Release   # -> build/host/Release/fefw_runtime_patcher.dll
+cmake -S . -B build/host -A x64   # Visual Studio generator, default x64 (SSE2) code generation
+cmake --build build/host --config Release --target fefw_runtime_patcher
 ```
+
+The Visual Studio build produces `build/host/Release/fefw_runtime_patcher.dll`.
+For redistribution, target generic x86-64 when compiling **and linking** the Windows DLL and its dependencies.
+A DLL built for the packager's CPU can fail at startup with `0xC000001D` (illegal instruction) on another PC.
+With GCC or Clang, use `-march=x86-64` instead of `-march=native`. With Zig, pass
+`-target x86_64-windows-gnu -mcpu=baseline` to both `zig cc` and `zig c++` (including the final link).
+The Windows DLL build rejects common above-baseline compiler targets by default. If you supply a prebuilt
+`FEFW_ZSTD_TARGET`, check its CPU target separately. For an intentionally machine-specific local build,
+configure with `-DFEFW_REQUIRE_PORTABLE_X64=OFF`.
 
 Install it as `<mods>/FEFW_RuntimePatcher/exefs/fefw_runtime_patcher.dll` and put the class mods beside it as usual
 (`<mods>/<mod>/romfs/GameData/Classes/<id>.json`, or legacy `.delta` / `manifest.json`). At load it scans every
