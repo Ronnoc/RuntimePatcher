@@ -4,7 +4,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
-<!-- release: minor -->
+## [0.5.0]
 
 ### Automated releases
 - Auto release workflow: keeps a release PR (`release: vX.Y.Z`, branch `release/next`) up to date with the
