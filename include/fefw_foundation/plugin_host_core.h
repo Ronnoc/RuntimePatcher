@@ -46,16 +46,23 @@ typedef struct FefwConfigTabConfig {
     uint32_t config_title_idx_reg;      // +0x44: register holding tab_idx at config_tab_title_pre
     uint32_t config_title_mid_reg;      // +0x48: register holding title MID ptr at config_tab_title_pre
     uint32_t config_title_out_reg;      // +0x4C: register holding resolved char* at config_tab_title_post
-    uint64_t config_hide_pane_va;       // +0x50: main-relative rodata VA of right-side pane name to hide/restore
-    uint64_t config_help_pane_va;       // +0x58: main-relative rodata VA of bottom help text pane path
+    uint64_t config_hide_pane_va;          // +0x50: main-relative rodata VA of right-side pane name to hide/restore
+    uint64_t config_help_pane_va;          // +0x58: main-relative rodata VA of bottom help text pane path
+    uint64_t config_header_build_pane;     // +0x60: optional section header post-attach builder (main-relative)
+    uint64_t config_set_text_raw;          // +0x68: optional SetTextRaw(pane, child_name, utf8) (main-relative)
+    uint64_t config_header_title_pane_va;  // +0x70: optional main-relative rodata VA of header title text pane name
+    uint32_t vt_post_attach;               // +0x78: optional post-attach vtable offset on menu item
+    uint32_t vt_is_fixed_pos;              // +0x7C: optional fixed-position query vtable offset (overridden to 0 on config tab)
 } FefwConfigTabConfig;
 
 #ifdef __cplusplus
 }  // extern "C"
 
-static_assert(sizeof(FefwConfigTabConfig) == 0x60, "FefwConfigTabConfig must have zero implicit padding");
+static_assert(sizeof(FefwConfigTabConfig) == 0x80, "FefwConfigTabConfig must have zero implicit padding");
 static_assert(offsetof(FefwConfigTabConfig, config_hide_pane_va) == 0x50,
               "FefwConfigTabConfig::config_hide_pane_va layout check");
+static_assert(offsetof(FefwConfigTabConfig, config_header_build_pane) == 0x60,
+              "FefwConfigTabConfig::config_header_build_pane layout check");
 
 namespace fefw_foundation {
 
@@ -110,15 +117,25 @@ private:
 // ------------------------------------------------------------------------------------------------
 constexpr size_t kMaxUiItemVtableBytes = 0x248;
 
+struct ConfigHeaderMeta {
+    uint8_t category;
+    uint8_t pad[7];
+    const char* pane_name;
+};
+
 struct PluginMenuItem {
     uint8_t native[0xA0];       // engine ConfigMenuItem header
     PluginMenuItem* owner;      // 0xA0: always self
     const FefwMenuEntry* entry; // 0xA8
     uint64_t table[kMaxUiItemVtableBytes / 8];
     FefwMenuStepFn step;        // Left / Right, set by menu_set_step
+    uint8_t is_config_header;   // 1 if created by add_config_header
+    uint8_t header_pad[7];
+    ConfigHeaderMeta header_meta;
+    char header_pane_name[24];  // unique pane name, e.g. "FEFW_HDR_000"
 };
 static_assert(offsetof(PluginMenuItem, owner) == 0xA0, "native ConfigMenuItem prefix");
-static_assert(sizeof(PluginMenuItem) <= 0x300, "menu items are allocated as 0x300 bytes");
+static_assert(sizeof(PluginMenuItem) <= 0x340, "menu item size sanity check");
 
 struct MenuPlatform {
     uintptr_t main_base = 0;
@@ -140,10 +157,13 @@ public:
     static constexpr int kKeyLen = 64;
 
     bool init(const FefwMenuConfig& cfg, const MenuPlatform& plat);
-    bool init_config_tab(const FefwConfigTabConfig& cfg, uint64_t slot_set_pane);
+    bool init_config_tab(const FefwConfigTabConfig& cfg, uint64_t slot_set_pane, uint64_t slot_header_pane = 0,
+                         uint64_t slot_is_fixed_pos = 0);
     void disable();
     bool is_ready() const { return ready_; }
     bool is_config_tab_ready() const { return config_tab_ready_; }
+    bool is_config_header_ready() const { return config_header_ready_; }
+    bool has_config_is_fixed_pos() const { return config_slot_is_fixed_pos_ != 0 && config_cfg_.vt_is_fixed_pos != 0; }
     const FefwConfigTabConfig& config_tab_cfg() const { return config_cfg_; }
 
     int register_system_menu_provider(FefwMenuProviderFn fn, void* user);
@@ -157,6 +177,7 @@ public:
     int register_menu_closed_callback(FefwMenuClosedFn fn, void* user);
 
     void* add_entry(void* menu, const FefwMenuEntry* entry);
+    void* add_config_header(void* menu, const FefwMenuEntry* entry);
     void* open_submenu(void* item);
     void refresh(void* item);
     static int set_step(void* item, FefwMenuStepFn fn);
@@ -180,6 +201,7 @@ public:
     static int handle_step(PluginMenuItem* item, int dir);
     void handle_dtor(PluginMenuItem* item, int which);
     void handle_config_set_pane(PluginMenuItem* item);
+    void handle_config_header_pane(PluginMenuItem* item);
 
     int live_rows() const;
     bool has_menu_closed_callbacks() const;
@@ -227,6 +249,8 @@ private:
 
     void lock() const;
     void unlock() const;
+    void* add_config_header_internal(void* menu, const FefwMenuEntry* entry, bool is_fallback);
+    void update_config_header_text(PluginMenuItem* item);
 
     static const char* subgroup_menu_text(void* user, void* item);
     static int subgroup_menu_confirm(void* user, void* item);
@@ -239,6 +263,7 @@ private:
     MenuPlatform plat_{};
     bool ready_ = false;
     bool config_tab_ready_ = false;
+    bool config_header_ready_ = false;
 
     MenuProvider menu_providers_[kMaxCallbacks]{};
     volatile int menu_provider_count_ = 0;
@@ -259,8 +284,13 @@ private:
     volatile int menu_closed_pending_ = 0;
     uint64_t orig_dtor_[2] = {0, 0};
     uint64_t config_slot_set_pane_ = 0;
+    uint64_t config_slot_header_pane_ = 0;
+    uint64_t config_slot_is_fixed_pos_ = 0;
     uint64_t orig_set_pane_ = 0;
+    uint32_t config_header_seq_ = 0;
     uint8_t config_tab_category_ = 0;
+    bool config_provider_emitted_ = false;
+    bool config_other_header_emitted_ = false;
     void* active_config_menu_ = nullptr;
     const char* pending_config_tab_title_ = nullptr;
 };

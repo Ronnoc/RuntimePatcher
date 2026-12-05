@@ -53,7 +53,12 @@ or `"0x..."` strings; keys starting with `_` and `note` fields are ignored.
   - Optional tabbed Options/Config `Mods` tab service (`register_config_tab_provider`): when the profile provides
     `config_menu_items`, `config_tab_title_pre`, `config_tab_title_post`, `config_item_set_pane`, `config_select_help`
     plus `game.CONFIG_*` / `game.VT_SET_PANE` entries, plugins can add rows into an extra `Mods` tab in Options.
-    Profiles without these keys build normally and `register_config_tab_provider` simply returns `0`.
+    When `game.CONFIG_HEADER_BUILD_PANE`, `game.CONFIG_SET_TEXT_RAW`, `game.CONFIG_HEADER_TITLE_PANE_VA`, and
+    `game.VT_POST_ATTACH` are also present, plugins can additionally emit non-selectable native section headers via
+    `menu_add_config_header` (matching the grouping headers on vanilla Options tabs). Optional `game.VT_IS_FIXED_POS`
+    overrides the fixed-position vtable query to return `0` on config-tab rows and headers so cloned headers and
+    scrolled rows reposition cleanly.
+    Profiles without these keys build normally and the corresponding APIs simply return `0` / `NULL`.
 - `game`: becomes `FEFW_GAME_<NAME>` macros in `build/nx/gen/fefw_game_offsets.h`, used by `nx/src/nx_game_hooks.cpp`.
 
 Everything else (main's build id, `.text` extent, `MOD0` offset, `.bss` tail boot-slot address, PLT/GOT slots of

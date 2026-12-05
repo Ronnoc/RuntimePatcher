@@ -145,6 +145,8 @@ bool g_on_frame_registered = false;
 bool g_system_menu_hooked = false;
 int g_config_tab_hook_state = 0;  // 0 = unattempted, 1 = ok, -1 = failed
 uint64_t g_slot_config_pane = 0;
+uint64_t g_slot_config_header_pane = 0;
+uint64_t g_slot_config_is_fixed_pos = 0;
 FefwApi g_fefw_api{};
 fefw_foundation::MenuHost g_menu_host;
 fefw_foundation::ServiceRegistry g_services;
@@ -722,6 +724,14 @@ void slot_config_set_pane(NxCtx* c, void*) {
     g_menu_host.handle_config_set_pane(item);
 }
 
+void slot_config_header_pane(NxCtx* c, void*) {
+    CtxScope scope(c);
+    auto* item = reinterpret_cast<fefw_foundation::PluginMenuItem*>(NxModRegs(c)[0]);
+    g_menu_host.handle_config_header_pane(item);
+}
+
+void slot_config_is_fixed_pos(NxCtx* c, void*) { NxModRegs(c)[0] = 0; }
+
 void on_system_menu(void*, uint64_t* regs) {
     g_menu_host.on_system_menu(reinterpret_cast<void*>(regs[g_system_menu_reg]));
 }
@@ -839,6 +849,9 @@ int api_register_menu_closed_callback(FefwMenuClosedFn fn, void* user) {
 }
 
 void* api_menu_add_entry(void* menu, const FefwMenuEntry* entry) { return g_menu_host.add_entry(menu, entry); }
+void* api_menu_add_config_header(void* menu, const FefwMenuEntry* entry) {
+    return g_menu_host.add_config_header(menu, entry);
+}
 void* api_menu_open_submenu(void* item) { return g_menu_host.open_submenu(item); }
 void api_menu_refresh(void* item) { g_menu_host.refresh(item); }
 int api_menu_set_step(void* item, FefwMenuStepFn fn) { return fefw_foundation::MenuHost::set_step(item, fn); }
@@ -1013,17 +1026,45 @@ NXMOD_EXPORT const FefwApi* fefw_nxmod_host_attach(const NxModApi* nx_api, const
         g_fefw_api.register_mid_hook_ordered = &api_register_mid_hook_ordered;
         g_fefw_api.register_mid_hook_at = &api_register_mid_hook_at;
         g_fefw_api.register_config_tab_provider = &api_register_config_tab_provider;
+        g_fefw_api.menu_add_config_header = &api_menu_add_config_header;
 
         g_host_initialized = true;
     }
 
-    if (g_menu_host.is_ready() && !g_menu_host.is_config_tab_ready() &&
-        game_cfg->size >= sizeof(FefwHostGameConfig) && game_cfg->config_tab.config_menu_vtable != 0) {
-        if (!g_slot_config_pane) {
-            g_slot_config_pane = g_host_nx->make_function(&slot_config_set_pane, nullptr);
-        }
-        if (g_slot_config_pane && g_menu_host.init_config_tab(game_cfg->config_tab, g_slot_config_pane)) {
-            if (g_config_tab_hook_state < 0) g_config_tab_hook_state = 0;
+    constexpr size_t kMinConfigTabHostSize =
+        offsetof(FefwHostGameConfig, config_tab) + offsetof(FefwConfigTabConfig, config_header_build_pane);
+    if (g_menu_host.is_ready() && game_cfg->size >= kMinConfigTabHostSize &&
+        game_cfg->config_tab.config_menu_vtable != 0) {
+        const bool has_header_fields = game_cfg->size >= sizeof(FefwHostGameConfig) &&
+                                       game_cfg->config_tab.config_header_build_pane != 0 &&
+                                       game_cfg->config_tab.config_set_text_raw != 0 &&
+                                       game_cfg->config_tab.config_header_title_pane_va != 0 &&
+                                       game_cfg->config_tab.vt_post_attach != 0;
+        const bool has_fixed_pos =
+            game_cfg->size >= sizeof(FefwHostGameConfig) && game_cfg->config_tab.vt_is_fixed_pos != 0;
+        const bool need_init = !g_menu_host.is_config_tab_ready() ||
+                               (has_header_fields && !g_menu_host.is_config_header_ready()) ||
+                               (has_fixed_pos && !g_menu_host.has_config_is_fixed_pos());
+        if (need_init) {
+            if (!g_slot_config_pane) {
+                g_slot_config_pane = g_host_nx->make_function(&slot_config_set_pane, nullptr);
+            }
+            if (has_header_fields && !g_slot_config_header_pane) {
+                g_slot_config_header_pane = g_host_nx->make_function(&slot_config_header_pane, nullptr);
+            }
+            if (has_fixed_pos && !g_slot_config_is_fixed_pos) {
+                g_slot_config_is_fixed_pos = g_host_nx->make_function(&slot_config_is_fixed_pos, nullptr);
+            }
+            FefwConfigTabConfig ccfg{};
+            const size_t avail = game_cfg->size - offsetof(FefwHostGameConfig, config_tab);
+            const size_t copy_bytes = avail < sizeof(FefwConfigTabConfig) ? avail : sizeof(FefwConfigTabConfig);
+            std::memcpy(&ccfg, &game_cfg->config_tab, copy_bytes);
+            if (g_slot_config_pane &&
+                g_menu_host.init_config_tab(ccfg, g_slot_config_pane,
+                                            has_header_fields ? g_slot_config_header_pane : 0,
+                                            has_fixed_pos ? g_slot_config_is_fixed_pos : 0)) {
+                if (g_config_tab_hook_state < 0) g_config_tab_hook_state = 0;
+            }
         }
     }
     return &g_fefw_api;

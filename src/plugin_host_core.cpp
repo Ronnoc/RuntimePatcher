@@ -192,43 +192,89 @@ bool MenuHost::init(const FefwMenuConfig& cfg, const MenuPlatform& plat) {
     return true;
 }
 
-bool MenuHost::init_config_tab(const FefwConfigTabConfig& cfg, uint64_t slot_set_pane) {
+bool MenuHost::init_config_tab(const FefwConfigTabConfig& cfg, uint64_t slot_set_pane, uint64_t slot_header_pane,
+                               uint64_t slot_is_fixed_pos) {
+    // Validate all inputs before mutating state so a failed re-init never tears down an active config tab.
     if (!ready_ || !slot_set_pane || !cfg.config_menu_vtable || !cfg.config_set_tab_count) {
-        config_tab_ready_ = false;
         return false;
     }
     if (cfg.vanilla_tab_count == 0 || cfg.vanilla_tab_count >= 16) {
-        config_tab_ready_ = false;
         return false;
     }
     const size_t max_slot = (cfg_.ui_item_vtable_bytes / 8) - 2;
     if ((cfg.vt_set_pane % 8) != 0 || (cfg.vt_set_pane / 8) >= max_slot) {
-        config_tab_ready_ = false;
         return false;
     }
     if (cfg.config_item_cat_off > sizeof(PluginMenuItem::native) - 8 ||
-        cfg.config_item_pane_off > sizeof(PluginMenuItem::native) - 8) {
-        config_tab_ready_ = false;
+        cfg.config_item_pane_off > sizeof(PluginMenuItem::native) - 16) {
         return false;
     }
     if (cfg.config_menu_reg > 30 || cfg.config_title_idx_reg > 30 || cfg.config_title_mid_reg > 30 ||
         cfg.config_title_out_reg > 30) {
-        config_tab_ready_ = false;
         return false;
     }
+    if (cfg.vt_post_attach != 0 && ((cfg.vt_post_attach % 8) != 0 || (cfg.vt_post_attach / 8) >= max_slot)) {
+        return false;
+    }
+    if (cfg.vt_is_fixed_pos != 0 && ((cfg.vt_is_fixed_pos % 8) != 0 || (cfg.vt_is_fixed_pos / 8) >= max_slot)) {
+        return false;
+    }
+    const bool header_ok = (slot_header_pane != 0 && cfg.config_header_build_pane != 0 &&
+                            cfg.config_set_text_raw != 0 && cfg.config_header_title_pane_va != 0 &&
+                            cfg.vt_post_attach != 0);
+    const uint64_t fixed_pos_slot = (slot_is_fixed_pos != 0 && cfg.vt_is_fixed_pos != 0) ? slot_is_fixed_pos : 0;
+
+    lock();
+    const bool was_ready = config_tab_ready_;
+    const FefwConfigTabConfig prev_cfg = config_cfg_;
+    const uint64_t prev_header_slot = config_slot_header_pane_;
+    const uint64_t prev_fixed_slot = config_slot_is_fixed_pos_;
+    const bool prev_header_ready = config_header_ready_;
+
     config_cfg_ = cfg;
     config_slot_set_pane_ = slot_set_pane;
     config_tab_category_ = static_cast<uint8_t>(cfg.vanilla_tab_count);
-    orig_set_pane_ = 0;
-    active_config_menu_ = nullptr;
-    pending_config_tab_title_ = nullptr;
+    if (header_ok) {
+        config_slot_header_pane_ = slot_header_pane;
+        config_header_ready_ = true;
+    } else if (was_ready && prev_header_ready) {
+        // Keep already-enabled header capability on monotonic re-init.
+        config_cfg_.config_header_build_pane = prev_cfg.config_header_build_pane;
+        config_cfg_.config_set_text_raw = prev_cfg.config_set_text_raw;
+        config_cfg_.config_header_title_pane_va = prev_cfg.config_header_title_pane_va;
+        config_cfg_.vt_post_attach = prev_cfg.vt_post_attach;
+        config_slot_header_pane_ = prev_header_slot;
+        config_header_ready_ = true;
+    } else {
+        config_slot_header_pane_ = 0;
+        config_header_ready_ = false;
+    }
+    if (fixed_pos_slot) {
+        config_slot_is_fixed_pos_ = fixed_pos_slot;
+    } else if (was_ready && prev_fixed_slot && prev_cfg.vt_is_fixed_pos) {
+        config_cfg_.vt_is_fixed_pos = prev_cfg.vt_is_fixed_pos;
+        config_slot_is_fixed_pos_ = prev_fixed_slot;
+    } else {
+        config_slot_is_fixed_pos_ = 0;
+    }
+    if (!was_ready) {
+        orig_set_pane_ = 0;
+        config_header_seq_ = 0;
+        config_provider_emitted_ = false;
+        config_other_header_emitted_ = false;
+        active_config_menu_ = nullptr;
+        pending_config_tab_title_ = nullptr;
+    }
     config_tab_ready_ = true;
+    unlock();
     return true;
 }
 
 void MenuHost::disable() {
     ready_ = false;
     config_tab_ready_ = false;
+    config_header_ready_ = false;
+    config_slot_is_fixed_pos_ = 0;
 }
 
 const char* MenuHost::subgroup_menu_text(void* user, void* item) {
@@ -510,6 +556,18 @@ int MenuHost::register_menu_closed_callback(FefwMenuClosedFn fn, void* user) {
 
 void* MenuHost::add_entry(void* menu, const FefwMenuEntry* entry) {
     if (!menu || !entry || !ready_) return nullptr;
+    const bool in_config_tab = (config_tab_ready_ && menu == active_config_menu_);
+    if (in_config_tab && !config_provider_emitted_) {
+        config_provider_emitted_ = true;
+        // If an earlier provider emitted section headers, separate subsequent ungrouped providers under an "Other"
+        // header once so their rows are not visually attributed to the previous provider's last section.
+        if (config_header_ready_ && config_header_seq_ > 0 && !config_other_header_emitted_) {
+            config_other_header_emitted_ = true;
+            static const FefwMenuEntry kOtherHeaderEntry = {
+                [](void*, void*) -> const char* { return "Other"; }, nullptr, nullptr};
+            add_config_header_internal(menu, &kOtherHeaderEntry, true);
+        }
+    }
     void* heap = **reinterpret_cast<void***>(plat_.main_base + cfg_.ui_heap_got);
     const uint64_t alloc_args[4] = {reinterpret_cast<uint64_t>(heap), sizeof(PluginMenuItem), 16, 0};
     auto* item =
@@ -527,15 +585,76 @@ void* MenuHost::add_entry(void* menu, const FefwMenuEntry* entry) {
     orig_dtor_[1] = vt[1];
     vt[0] = plat_.slot_dtor[0];
     vt[1] = plat_.slot_dtor[1];
-    if (config_tab_ready_ && menu == active_config_menu_) {
+    if (in_config_tab) {
         orig_set_pane_ = vt[config_cfg_.vt_set_pane / 8];
         vt[config_cfg_.vt_set_pane / 8] = config_slot_set_pane_;
+        if (config_slot_is_fixed_pos_ && config_cfg_.vt_is_fixed_pos) {
+            vt[config_cfg_.vt_is_fixed_pos / 8] = config_slot_is_fixed_pos_;
+        }
         *reinterpret_cast<const uint8_t**>(item->native + config_cfg_.config_item_cat_off) = &config_tab_category_;
     }
     atomic_add_fetch(&live_rows_, 1);
     atomic_store_rel(&menu_closed_pending_, 0);
     *reinterpret_cast<uint64_t**>(item->native) = vt;
     *reinterpret_cast<uint32_t*>(item->native + 0x50) = 0x00010101;  // visible / enabled flags
+    item->owner = item;
+    item->entry = entry;
+    item->step = nullptr;
+    item->is_config_header = 0;
+    std::memset(item->header_pad, 0, sizeof(item->header_pad));
+    item->header_meta = {};
+    item->header_pane_name[0] = '\0';
+    const uint64_t add_args[2] = {reinterpret_cast<uint64_t>(menu), reinterpret_cast<uint64_t>(item)};
+    plat_.call_game(plat_.main_base + cfg_.ui_add_item, add_args, 2);
+    return item;
+}
+
+void* MenuHost::add_config_header(void* menu, const FefwMenuEntry* entry) {
+    return add_config_header_internal(menu, entry, false);
+}
+
+void* MenuHost::add_config_header_internal(void* menu, const FefwMenuEntry* entry, bool is_fallback) {
+    if (!menu || !entry || !ready_ || !config_tab_ready_ || !config_header_ready_ || menu != active_config_menu_) {
+        return nullptr;
+    }
+    void* heap = **reinterpret_cast<void***>(plat_.main_base + cfg_.ui_heap_got);
+    const uint64_t alloc_args[4] = {reinterpret_cast<uint64_t>(heap), sizeof(PluginMenuItem), 16, 0};
+    auto* item =
+        reinterpret_cast<PluginMenuItem*>(plat_.call_game(plat_.main_base + cfg_.ui_alloc, alloc_args, 4));
+    if (!item) return nullptr;
+    std::memset(item->native, 0, sizeof(item->native));
+    std::memcpy(item->table, reinterpret_cast<const void*>(plat_.main_base + cfg_.ui_item_vtable),
+                cfg_.ui_item_vtable_bytes);
+    uint64_t* vt = item->table + 2;  // skip offset-to-top + typeinfo
+    vt[cfg_.vt_text / 8] = plat_.slot_text;
+    vt[cfg_.vt_confirm / 8] = plat_.slot_confirm;
+    vt[cfg_.vt_right / 8] = plat_.slot_right;
+    vt[cfg_.vt_left / 8] = plat_.slot_left;
+    orig_dtor_[0] = vt[0];
+    orig_dtor_[1] = vt[1];
+    vt[0] = plat_.slot_dtor[0];
+    vt[1] = plat_.slot_dtor[1];
+    vt[config_cfg_.vt_post_attach / 8] = config_slot_header_pane_;
+    if (config_slot_is_fixed_pos_ && config_cfg_.vt_is_fixed_pos) {
+        vt[config_cfg_.vt_is_fixed_pos / 8] = config_slot_is_fixed_pos_;
+    }
+
+    item->is_config_header = 1;
+    std::memset(item->header_pad, 0, sizeof(item->header_pad));
+    std::snprintf(item->header_pane_name, sizeof(item->header_pane_name), "FEFW_HDR_%03u", config_header_seq_++);
+    item->header_meta = {};
+    item->header_meta.category = config_tab_category_;
+    item->header_meta.pane_name = item->header_pane_name;
+    *reinterpret_cast<const ConfigHeaderMeta**>(item->native + config_cfg_.config_item_cat_off) = &item->header_meta;
+
+    config_provider_emitted_ = true;
+    if (!is_fallback) config_other_header_emitted_ = false;
+
+    atomic_add_fetch(&live_rows_, 1);
+    atomic_store_rel(&menu_closed_pending_, 0);
+    *reinterpret_cast<uint64_t**>(item->native) = vt;
+    // [0x50] = 0 (non-selectable, cursor skips header), [0x51] = 1 (visible), [0x52] = 0 (disabled)
+    *reinterpret_cast<uint32_t*>(item->native + 0x50) = 0x00000100;
     item->owner = item;
     item->entry = entry;
     item->step = nullptr;
@@ -559,6 +678,17 @@ void* MenuHost::open_submenu(void* item) {
 
 void MenuHost::refresh(void* item) {
     if (!item || !ready_) return;
+    auto* pi = static_cast<PluginMenuItem*>(item);
+    if (pi->is_config_header) {
+        update_config_header_text(pi);
+        return;
+    }
+    // Off-screen rows share recycled row panes with on-screen rows; calling ui_refresh while
+    // native[0x4d] (shown flag) == 0 would overwrite whichever visible row currently owns that pane.
+    if (pi->native[0x4d] != 1) {
+        pi->native[0x4e] = 1;  // mark dirty so the row redraws when scrolled back into view
+        return;
+    }
     const uint64_t arg = reinterpret_cast<uint64_t>(item);
     plat_.call_game(plat_.main_base + cfg_.ui_refresh, &arg, 1);
 }
@@ -605,12 +735,18 @@ void MenuHost::on_config_menu_items(void* menu) {
         ~ActiveScope() { *slot = prev; }
     } scope(&active_config_menu_, menu);
 
+    config_header_seq_ = 0;
+    config_other_header_emitted_ = false;
+
     int n = atomic_load_acq(&config_tab_provider_count_);
     if (n > kMaxCallbacks) n = kMaxCallbacks;
     ConfigTabProvider sorted[kMaxCallbacks];
     for (int i = 0; i < n; ++i) sorted[i] = config_tab_providers_[i];
     insertion_sort_by_order(sorted, n);
-    for (int i = 0; i < n; ++i) sorted[i].fn(sorted[i].user, menu);
+    for (int i = 0; i < n; ++i) {
+        config_provider_emitted_ = false;
+        sorted[i].fn(sorted[i].user, menu);
+    }
 }
 
 void MenuHost::on_config_tab_title_pre(uint64_t* regs) {
@@ -710,6 +846,30 @@ void MenuHost::handle_config_set_pane(PluginMenuItem* item) {
         0,
     };
     plat_.call_game(plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_set_child_visible), args, 3);
+}
+
+void MenuHost::update_config_header_text(PluginMenuItem* item) {
+    if (!item || !ready_ || !config_tab_ready_ || !config_header_ready_ || !plat_.call_game) return;
+    const uint8_t* slot = item->native + config_cfg_.config_item_pane_off;
+    void* pane = *reinterpret_cast<void* const*>(slot);
+    const uint8_t* ctrl = *reinterpret_cast<const uint8_t* const*>(slot + 8);
+    // Validate the weak_ptr control block before dereferencing `pane` (libc++ __shared_weak_count stores
+    // strong owner count - 1 at +8, so < 0 means the underlying layout pane has expired).
+    if (!pane || !ctrl || *reinterpret_cast<const int64_t*>(ctrl + 8) < 0) return;
+    const char* txt = handle_text(item);
+    const uint64_t args[3] = {
+        reinterpret_cast<uint64_t>(pane),
+        static_cast<uint64_t>(plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_header_title_pane_va)),
+        reinterpret_cast<uint64_t>(txt ? txt : ""),
+    };
+    plat_.call_game(plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_set_text_raw), args, 3);
+}
+
+void MenuHost::handle_config_header_pane(PluginMenuItem* item) {
+    if (!item || !ready_ || !config_tab_ready_ || !config_header_ready_ || !plat_.call_game) return;
+    const uint64_t build_arg = reinterpret_cast<uint64_t>(item);
+    plat_.call_game(plat_.main_base + static_cast<uintptr_t>(config_cfg_.config_header_build_pane), &build_arg, 1);
+    update_config_header_text(item);
 }
 
 int MenuHost::live_rows() const { return atomic_load_acq(&live_rows_); }

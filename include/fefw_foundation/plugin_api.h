@@ -214,6 +214,12 @@ typedef struct FefwApi {
     // Mods tab, while submenus opened via `menu_open_submenu(item)` remain standard popups.
     // Returns 1 on success, 0 if unavailable, full, or invalid.
     int (*register_config_tab_provider)(int order, FefwMenuProviderFn fn, void* user);
+
+    // (appended to version 3; check `size`) Appends a non-selectable native section header row inside the generic
+    // Options/Config "Mods" tab (matching the grouping headers used on vanilla Options tabs). `entry->text` provides
+    // the UTF-8 header title; `entry->confirm` is not invoked. Returns the native item, or NULL if called outside a
+    // `register_config_tab_provider` callback or if the game profile does not provide section header addresses.
+    void* (*menu_add_config_header)(void* menu, const FefwMenuEntry* entry);
 } FefwApi;
 
 #define FEFW_SETTINGS_NOT_READY (-2)

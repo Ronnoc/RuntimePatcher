@@ -279,6 +279,15 @@ struct FakeGameEnv {
         std::string text;
     };
     std::vector<HelpCall> help_calls;
+    struct RawTextCall {
+        void* pane;
+        uintptr_t child_va;
+        std::string text;
+    };
+    std::vector<RawTextCall> raw_text_calls;
+    int header_build_pane_calls = 0;
+    void* fake_header_pane = reinterpret_cast<void*>(0x9999);
+    int64_t fake_header_ctrl[2] = {0, 0};  // [0]=vtable, [1]=shared_owners_ (>= 0 means alive, -1 means expired)
     std::vector<std::string> call_order;
 };
 
@@ -324,6 +333,21 @@ static uint64_t fake_call_game(uintptr_t addr, const uint64_t* args, int nargs) 
         const char* txt = reinterpret_cast<const char*>(args[2]);
         e->help_calls.push_back(
             {reinterpret_cast<void*>(args[0]), static_cast<uintptr_t>(args[1]), txt ? std::string(txt) : ""});
+        return 0;
+    }
+    if (addr == base + 0x170) {  // config_header_build_pane(item)
+        ++e->header_build_pane_calls;
+        auto* item = reinterpret_cast<PluginMenuItem*>(args[0]);
+        *reinterpret_cast<void**>(item->native + 0x30) = e->fake_header_pane;
+        *reinterpret_cast<void**>(item->native + 0x38) = e->fake_header_ctrl;
+        e->call_order.push_back("header_build_pane");
+        return 0;
+    }
+    if (addr == base + 0x180) {  // config_set_text_raw(pane, child_name, utf8)
+        const char* txt = reinterpret_cast<const char*>(args[2]);
+        e->raw_text_calls.push_back(
+            {reinterpret_cast<void*>(args[0]), static_cast<uintptr_t>(args[1]), txt ? std::string(txt) : ""});
+        e->call_order.push_back("set_text_raw");
         return 0;
     }
     if (addr == 0xDEAD0001ull) {
@@ -1577,6 +1601,7 @@ static void test_dynpatch_arm64() {
     // Verify FefwApi::register_mid_hook_at sits after register_mid_hook_ordered (ABI append-only invariant)
     CHECK(offsetof(FefwApi, register_mid_hook_at) > offsetof(FefwApi, register_mid_hook_ordered));
     CHECK(offsetof(FefwApi, register_config_tab_provider) > offsetof(FefwApi, register_mid_hook_at));
+    CHECK(offsetof(FefwApi, menu_add_config_header) > offsetof(FefwApi, register_config_tab_provider));
 }
 
 static void test_menu_host_config_tab() {
@@ -1587,8 +1612,9 @@ static void test_menu_host_config_tab() {
     uintptr_t base = reinterpret_cast<uintptr_t>(env.mem);
     *reinterpret_cast<void**>(env.mem + 0x200) = env.fake_heap_ptr;
     uint64_t* fake_vt_prefix = reinterpret_cast<uint64_t*>(env.mem + 0x300);
-    fake_vt_prefix[2] = 0xDEAD0001ull;           // dtor[0]
-    fake_vt_prefix[3] = 0xDEAD0002ull;           // dtor[1]
+    fake_vt_prefix[2] = 0xDEAD0001ull;             // dtor[0]
+    fake_vt_prefix[3] = 0xDEAD0002ull;             // dtor[1]
+    fake_vt_prefix[2 + 0x70 / 8] = 0xDEAD0004ull;  // orig IsFixedPos
     fake_vt_prefix[2 + 0x80 / 8] = 0xDEAD0003ull;  // orig OnSetPane
 
     FefwMenuConfig cfg{};
@@ -1806,6 +1832,163 @@ static void test_menu_host_config_tab() {
     CHECK(closed_count == 1);
     host.flush_menu_closed();
     CHECK(closed_count == 1);
+
+    // Config section headers (add_config_header / handle_config_header_pane / refresh)
+    CHECK(!host.is_config_header_ready());
+    static const FefwMenuEntry kHdrEntry = {[](void* u, void*) -> const char* { return static_cast<const char*>(u); },
+                                            [](void*, void*) -> int { return FEFW_MENU_HANDLED; },
+                                            const_cast<char*>("Section 0")};
+    CHECK(host.add_config_header(config_menu, &kHdrEntry) == nullptr);
+
+    // Failed re-init (bad vt_post_attach, bad vt_is_fixed_pos, or OOB pane_off) must NOT tear down active config tab
+    {
+        FefwConfigTabConfig bad = ccfg;
+        bad.vt_post_attach = 0x84;  // unaligned
+        CHECK(!host.init_config_tab(bad, 0xB001, 0xB002, 0xB003));
+        CHECK(host.is_config_tab_ready());
+        CHECK(!host.is_config_header_ready());
+    }
+    {
+        FefwConfigTabConfig bad = ccfg;
+        bad.vt_is_fixed_pos = 0x74;  // unaligned
+        CHECK(!host.init_config_tab(bad, 0xB001, 0xB002, 0xB003));
+        CHECK(host.is_config_tab_ready());
+    }
+    {
+        FefwConfigTabConfig bad = ccfg;
+        bad.config_item_pane_off = sizeof(PluginMenuItem::native) - 8;  // needs 16 bytes for weak_ptr
+        CHECK(!host.init_config_tab(bad, 0xB001, 0xB002, 0xB003));
+        CHECK(host.is_config_tab_ready());
+    }
+
+    // Re-init with header fields + vt_is_fixed_pos enabled (and preserve orig_set_pane_)
+    ccfg.config_header_build_pane = 0x170;
+    ccfg.config_set_text_raw = 0x180;
+    ccfg.config_header_title_pane_va = 0x740;
+    ccfg.vt_post_attach = 0x88;
+    ccfg.vt_is_fixed_pos = 0x70;
+    CHECK(host.init_config_tab(ccfg, 0xB001, 0xB002, 0xB003));
+    CHECK(host.is_config_header_ready());
+    CHECK(host.has_config_is_fixed_pos());
+
+    // Monotonic re-init from an older config without header/fixed_pos must keep both enabled
+    {
+        FefwConfigTabConfig older = ccfg;
+        older.config_header_build_pane = 0;
+        older.config_set_text_raw = 0;
+        older.config_header_title_pane_va = 0;
+        older.vt_post_attach = 0;
+        older.vt_is_fixed_pos = 0;
+        CHECK(host.init_config_tab(older, 0xB001, 0, 0));
+        CHECK(host.is_config_header_ready());
+        CHECK(host.has_config_is_fixed_pos());
+    }
+
+    // Calling add_config_header outside on_config_menu_items must return nullptr
+    CHECK(host.add_config_header(config_menu, &kHdrEntry) == nullptr);
+
+    // Register a provider that emits two section headers before the 3 ungrouped providers
+    struct HeaderProvCtx {
+        MenuHost* host;
+        const FefwMenuEntry* hdr_a;
+        const FefwMenuEntry* hdr_b;
+        PluginMenuItem* item_a;
+        PluginMenuItem* item_b;
+    };
+    const char* dynamic_hdr = "Group A";
+    FefwMenuEntry hdr_a_entry = {[](void* u, void*) -> const char* { return *static_cast<const char**>(u); },
+                                 [](void*, void*) -> int { return FEFW_MENU_HANDLED; }, &dynamic_hdr};
+    FefwMenuEntry hdr_b_entry = {[](void*, void*) -> const char* { return "Group B"; }, nullptr, nullptr};
+    HeaderProvCtx hctx{&host, &hdr_a_entry, &hdr_b_entry, nullptr, nullptr};
+    CHECK(host.register_config_tab_provider(
+              -10,
+              [](void* u, void* menu) {
+                  auto* c = static_cast<HeaderProvCtx*>(u);
+                  c->item_a = static_cast<PluginMenuItem*>(c->host->add_config_header(menu, c->hdr_a));
+                  c->item_b = static_cast<PluginMenuItem*>(c->host->add_config_header(menu, c->hdr_b));
+              },
+              &hctx) == 1);
+
+    env.added.clear();
+    env.call_order.clear();
+    env.raw_text_calls.clear();
+    env.header_build_pane_calls = 0;
+    host.on_config_menu_items(config_menu);
+    CHECK(hctx.item_a != nullptr && hctx.item_b != nullptr);
+    CHECK(hctx.item_a->is_config_header == 1 && hctx.item_b->is_config_header == 1);
+    CHECK(hctx.item_a->native[0x50] == 0 && hctx.item_a->native[0x51] == 1 && hctx.item_a->native[0x52] == 0);
+    CHECK(std::strcmp(hctx.item_a->header_pane_name, "FEFW_HDR_000") == 0);
+    CHECK(std::strcmp(hctx.item_b->header_pane_name, "FEFW_HDR_001") == 0);
+    auto* meta_a = *reinterpret_cast<const ConfigHeaderMeta**>(hctx.item_a->native + 0x58);
+    CHECK(meta_a == &hctx.item_a->header_meta && meta_a->category == 3 &&
+          std::strcmp(meta_a->pane_name, "FEFW_HDR_000") == 0);
+    uint64_t* hdr_vt = *reinterpret_cast<uint64_t**>(hctx.item_a->native);
+    CHECK(hdr_vt[0x88 / 8] == 0xB002ull);
+    CHECK(hdr_vt[0x70 / 8] == 0xB003ull);          // IsFixedPos overridden to return 0 on headers
+    CHECK(hdr_vt[0x80 / 8] == 0xDEAD0003ull);      // OnSetPane untouched on headers
+    CHECK(MenuHost::handle_confirm(hctx.item_a) == FEFW_MENU_IGNORED);
+    CHECK(MenuHost::handle_step(hctx.item_a, 1) == 0);
+
+    // Ungrouped providers running after a header-emitting provider get ONE automatic "Other" header before them:
+    // [0]=Group A, [1]=Group B, [2]=Other (auto-header), [3]=early, [4]=mid, [5]=late.
+    CHECK(env.added.size() == 6);
+    PluginMenuItem* auto_other = env.added[2].second;
+    CHECK(auto_other->is_config_header == 1);
+    CHECK(std::strcmp(MenuHost::handle_text(auto_other), "Other") == 0);
+    CHECK(std::strcmp(auto_other->header_pane_name, "FEFW_HDR_002") == 0);
+
+    // Config-tab normal rows also get vt[vt_is_fixed_pos/8] == 0xB003, while popup submenu rows stay untouched
+    PluginMenuItem* normal_row = env.added[3].second;
+    CHECK(normal_row->is_config_header == 0);
+    uint64_t* normal_vt = *reinterpret_cast<uint64_t**>(normal_row->native);
+    CHECK(normal_vt[0x70 / 8] == 0xB003ull);
+    auto* sub_row2 = static_cast<PluginMenuItem*>(host.add_entry(sub, &kSubEntry));
+    CHECK(sub_row2 != nullptr);
+    uint64_t* sub_vt2 = *reinterpret_cast<uint64_t**>(sub_row2->native);
+    CHECK(sub_vt2[0x70 / 8] == 0xDEAD0004ull);
+    host.handle_dtor(sub_row2, 1);
+    env.added.pop_back();  // remove sub_row2 so the cleanup loop below does not double-destroy it
+
+    // handle_config_header_pane runs build_pane then set_text_raw with header text
+    env.fake_header_ctrl[1] = 0;  // alive weak_ptr (1 strong owner -> shared_owners_ == 0)
+    host.handle_config_header_pane(hctx.item_a);
+    CHECK(env.header_build_pane_calls == 1);
+    CHECK(env.raw_text_calls.size() == 1 && env.raw_text_calls[0].pane == env.fake_header_pane &&
+          env.raw_text_calls[0].child_va == base + 0x740 && env.raw_text_calls[0].text == "Group A");
+    CHECK(env.call_order.size() == 2 && env.call_order[0] == "header_build_pane" &&
+          env.call_order[1] == "set_text_raw");
+
+    // refresh() on a header updates header title text via set_text_raw without calling ui_refresh
+    int prev_refreshed = env.refreshed;
+    dynamic_hdr = "Group A (Updated)";
+    host.refresh(hctx.item_a);
+    CHECK(env.refreshed == prev_refreshed);
+    CHECK(env.raw_text_calls.size() == 2 && env.raw_text_calls[1].text == "Group A (Updated)");
+
+    // Expired or null weak_ptr control block on header must NOT dereference dangling pane
+    env.fake_header_ctrl[1] = -1;  // expired
+    host.refresh(hctx.item_a);
+    CHECK(env.raw_text_calls.size() == 2);
+    *reinterpret_cast<void**>(hctx.item_a->native + 0x38) = nullptr;
+    host.refresh(hctx.item_a);
+    CHECK(env.raw_text_calls.size() == 2);
+
+    // Off-screen normal row refresh must NOT call ui_refresh (which would clobber a shared on-screen pane),
+    // and must instead set dirty flag native[0x4e] = 1; on-screen row (native[0x4d] == 1) calls ui_refresh.
+    normal_row->native[0x4d] = 0;
+    normal_row->native[0x4e] = 0;
+    host.refresh(normal_row);
+    CHECK(env.refreshed == prev_refreshed);
+    CHECK(normal_row->native[0x4e] == 1);
+    normal_row->native[0x4d] = 1;
+    host.refresh(normal_row);
+    CHECK(env.refreshed == prev_refreshed + 1);
+
+    // Destroy all rows + headers -> menu_closed fires once more
+    for (auto& pair : env.added) host.handle_dtor(pair.second, 1);
+    CHECK(host.live_rows() == 0);
+    host.flush_menu_closed();
+    CHECK(closed_count == 2);
 
     for (auto* p : env.allocated) delete p;
     g_fake_env = nullptr;

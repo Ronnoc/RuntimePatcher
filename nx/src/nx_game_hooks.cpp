@@ -104,6 +104,8 @@ void item_dtor_complete(fefw_foundation::PluginMenuItem* item) { g_menu_host.han
 void item_dtor_deleting(fefw_foundation::PluginMenuItem* item) { g_menu_host.handle_dtor(item, 1); }
 #if defined(FEFW_GAME_CONFIG_MENU_VTABLE)
 void item_config_set_pane(fefw_foundation::PluginMenuItem* item) { g_menu_host.handle_config_set_pane(item); }
+void item_config_header_pane(fefw_foundation::PluginMenuItem* item) { g_menu_host.handle_config_header_pane(item); }
+uint32_t item_config_is_fixed_pos(fefw_foundation::PluginMenuItem*) { return 0; }
 #endif
 
 uintptr_t self_base() { return fefw_nx::find_module_base(reinterpret_cast<uintptr_t>(&self_base)); }
@@ -165,7 +167,22 @@ uintptr_t main_base() {
             ccfg.config_title_out_reg = FEFW_GAME_CONFIG_TITLE_OUT_REG;
             ccfg.config_hide_pane_va = FEFW_GAME_CONFIG_HIDE_PANE_VA;
             ccfg.config_help_pane_va = FEFW_GAME_CONFIG_HELP_PANE_VA;
-            g_menu_host.init_config_tab(ccfg, reinterpret_cast<uint64_t>(&item_config_set_pane));
+            uint64_t header_slot = 0;
+            uint64_t fixed_pos_slot = 0;
+#if defined(FEFW_GAME_CONFIG_HEADER_BUILD_PANE) && defined(FEFW_GAME_CONFIG_SET_TEXT_RAW) && \
+    defined(FEFW_GAME_CONFIG_HEADER_TITLE_PANE_VA) && defined(FEFW_GAME_VT_POST_ATTACH)
+            ccfg.config_header_build_pane = FEFW_GAME_CONFIG_HEADER_BUILD_PANE;
+            ccfg.config_set_text_raw = FEFW_GAME_CONFIG_SET_TEXT_RAW;
+            ccfg.config_header_title_pane_va = FEFW_GAME_CONFIG_HEADER_TITLE_PANE_VA;
+            ccfg.vt_post_attach = FEFW_GAME_VT_POST_ATTACH;
+            header_slot = reinterpret_cast<uint64_t>(&item_config_header_pane);
+#endif
+#if defined(FEFW_GAME_VT_IS_FIXED_POS)
+            ccfg.vt_is_fixed_pos = FEFW_GAME_VT_IS_FIXED_POS;
+            fixed_pos_slot = reinterpret_cast<uint64_t>(&item_config_is_fixed_pos);
+#endif
+            g_menu_host.init_config_tab(ccfg, reinterpret_cast<uint64_t>(&item_config_set_pane), header_slot,
+                                        fixed_pos_slot);
         }
 #endif
     }
@@ -197,6 +214,7 @@ int register_menu_closed_callback(FefwMenuClosedFn fn, void* user) {
     return g_menu_host.register_menu_closed_callback(fn, user);
 }
 void* menu_add_entry(void* menu, const FefwMenuEntry* entry) { return g_menu_host.add_entry(menu, entry); }
+void* menu_add_config_header(void* menu, const FefwMenuEntry* entry) { return g_menu_host.add_config_header(menu, entry); }
 void* menu_open_submenu(void* item) { return g_menu_host.open_submenu(item); }
 void menu_refresh(void* item) { g_menu_host.refresh(item); }
 int menu_set_step(void* item, FefwMenuStepFn fn) { return fefw_foundation::MenuHost::set_step(item, fn); }
@@ -645,6 +663,7 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     g_api.register_mid_hook_ordered = &register_mid_hook_ordered;
     g_api.register_mid_hook_at = &register_mid_hook_at;
     g_api.register_config_tab_provider = &register_config_tab_provider;
+    g_api.menu_add_config_header = &menu_add_config_header;
 
     memcpy(&g_api_v2, &g_api, offsetof(FefwApiV2Compat, get_buttons));
     g_api_v2.version = 2u;
