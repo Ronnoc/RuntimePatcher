@@ -33,24 +33,11 @@ jobs:
           echo "python: $py  cmake: $cm"
           [ "$py" = "$cm" ]
 
-      # The redistributed DLL must run on any x86-64 PC (no AVX-512 code outside the CRT's runtime dispatch) and carry
-      # its version: version.json next to it and a VERSIONINFO resource (Explorer > Properties > Details).
+      # The redistributed DLL must run on any x86-64 PC and carry its version (tools/check_windows_dll.ps1).
       - name: Windows DLL is portable and versioned
         if: runner.os == 'Windows'
         shell: pwsh
-        run: |
-          $dll = "build/host/Release/fefw_runtime_patcher.dll"
-          if (-not (Test-Path $dll)) { throw "missing $dll" }
-          if (-not (Test-Path "build/host/Release/version.json")) { throw "missing version.json next to the DLL" }
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
-          $zmm = (& $dumpbin.FullName /nologo /disasm $dll | Select-String -SimpleMatch "zmm").Count
-          Write-Host "zmm instructions: $zmm"
-          if ($zmm -gt 0) { throw "AVX-512 code in the DLL (see README: PC recompilation runtimes)" }
-          $want = (Get-Content build/host/version.json | ConvertFrom-Json).version
-          $have = (Get-Item $dll).VersionInfo.ProductVersion
-          Write-Host "VERSIONINFO: $have"
-          if ($have -ne $want) { throw "DLL ProductVersion '$have' != version.json '$want'" }
+        run: ./tools/check_windows_dll.ps1
 
   tools:
     name: Python tools
@@ -99,7 +86,8 @@ jobs:
 
   changelog:
     name: CHANGELOG updated
-    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'no-changelog')
+    # release/next (the release PR) only moves the notes; its runs also wait for approval, see auto-release.yml.
+    if: github.event_name == 'pull_request' && github.head_ref != 'release/next' && !contains(github.event.pull_request.labels.*.name, 'no-changelog')
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7

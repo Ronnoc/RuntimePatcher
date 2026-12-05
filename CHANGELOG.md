@@ -4,6 +4,11 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+### Release workflow
+- Release builds now run the same gates as CI on main before publishing: the Windows DLL check (no AVX-512,
+  VERSIONINFO; shared as `tools/check_windows_dll.ps1`) and `tools/check_public.py`.
+- The CHANGELOG check skips the release PR (`release/next`); its expected red CI run is documented.
+
 ## [0.5.0]
 
 ### Automated releases
