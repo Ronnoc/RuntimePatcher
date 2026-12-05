@@ -1,0 +1,91 @@
+name: Auto release
+
+# On every push to main:
+#   * VERSION has a CHANGELOG section but no tag yet (a release PR was just merged): tag vVERSION and publish it
+#     with release.yml;
+#   * otherwise, when CHANGELOG.md has notes under "## [Unreleased]": open or update the release PR
+#     (branch release/next: VERSION bump + CHANGELOG move, see tools/release_pr.py). Merging that PR releases.
+# Needs Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests".
+# The release PR is opened by GITHUB_TOKEN, so CI does not run on it; it runs on main after the merge.
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: auto-release
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.tag.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Tag a merged release
+        id: tag
+        run: |
+          v="$(python3 tools/release_pr.py pending)"
+          if [ -n "$v" ]; then
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git tag -a "v$v" -m "RuntimePatcher $v"
+            git push origin "v$v"
+            echo "tag=v$v" >> "$GITHUB_OUTPUT"
+            echo "Tagged v$v"
+          fi
+
+  publish:
+    needs: check
+    if: needs.check.outputs.tag != ''
+    uses: ./.github/workflows/release.yml
+    with:
+      tag: ${{ needs.check.outputs.tag }}
+    secrets:
+      FEFW_GAME_PROFILE: ${{ secrets.FEFW_GAME_PROFILE }}
+
+  release-pr:
+    needs: check
+    if: needs.check.outputs.tag == ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Open or update the release PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          next="$(python3 tools/release_pr.py next)"
+          open_pr="$(gh pr list --head release/next --state open --json number -q '.[0].number')"
+          if [ -z "$next" ]; then
+            echo "Nothing under Unreleased."
+            [ -z "$open_pr" ] || gh pr close "$open_pr" --comment "Nothing left to release." --delete-branch
+            exit 0
+          fi
+          python3 tools/release_pr.py notes > body.md
+          {
+            echo
+            echo "---"
+            echo "Merging this PR tags \`v$next\` and publishes the release (Auto release workflow)."
+            echo "Bump size: patch by default; add \`<!-- release: minor -->\` (or \`major\`) under Unreleased on main to change it."
+          } >> body.md
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -C release/next
+          python3 tools/release_pr.py apply
+          git commit -qam "release: v$next"
+          git push -f origin release/next
+          if [ -n "$open_pr" ]; then
+            gh pr edit "$open_pr" --title "release: v$next" --body-file body.md
+          else
+            gh label create release --color 0E8A16 --description "Release PR" 2>/dev/null || true
+            gh pr create --base main --head release/next --title "release: v$next" --body-file body.md --label release
+          fi

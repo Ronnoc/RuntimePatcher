@@ -767,7 +767,8 @@ def build_foundation(jobs: int):
             dst_npdm = os.path.join(pkg, "exefs", "main.npdm")
             patched = npdm_patcher.patch_npdm_file(src_npdm, dst_npdm)
             print(f"[+] patched exefs/main.npdm ({len(patched)} bytes; KAC code-patch SVCs enabled)")
-        fefw_version.write_version_json(os.path.join(pkg, "version.json"), FOUNDATION_DIR, "switch")
+        fefw_version.write_version_json(os.path.join(pkg, "version.json"), FOUNDATION_DIR, "switch",
+                                     {"profile_sha256": game_profile.fingerprint(PROFILE)} if PROFILE else None)
         with open(os.path.join(pkg, "README.txt"), "w", encoding="utf-8") as f:
             if HOOK_MODE == "dynamic":
                 f.write(f"FEFW RuntimePatcher {VERSION} (NRO loader, dynamic hook mode)\n"
@@ -783,7 +784,8 @@ def build_foundation(jobs: int):
         return nro
     out_nso = os.path.join(pkg, "exefs", MODULE_NAME)
     nso_tool.cmd_elf2nso(argparse.Namespace(elf=out_elf, out=out_nso))
-    fefw_version.write_version_json(os.path.join(pkg, "version.json"), FOUNDATION_DIR, "switch")
+    fefw_version.write_version_json(os.path.join(pkg, "version.json"), FOUNDATION_DIR, "switch",
+                                     {"profile_sha256": game_profile.fingerprint(PROFILE)} if PROFILE else None)
     with open(os.path.join(pkg, "README.txt"), "w", encoding="utf-8") as f:
         f.write(f"FEFW RuntimePatcher {VERSION} (static subsdk9 loader)\n"
                 "Required by every FEFW class mod. Copy this folder next to the class mod folders in\n"

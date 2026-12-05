@@ -77,8 +77,9 @@ def release_tuple(version):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
-def write_version_json(path, repo_dir=REPO_DIR, platform=None):
+def write_version_json(path, repo_dir=REPO_DIR, platform=None, extra=None):
     info = describe(repo_dir, platform)
+    info.update(extra or {})
     with open(path, "w", encoding="utf-8", newline="\n") as f:
         json.dump(info, f, indent=2)
         f.write("\n")

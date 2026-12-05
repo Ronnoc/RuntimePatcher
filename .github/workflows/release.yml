@@ -1,11 +1,27 @@
 name: Release
 
-# Tag push (vX.Y.Z): build the runtime from the FEFW_GAME_PROFILE secret and publish a GitHub release.
-# Manual run (Actions tab -> Release -> Run workflow): same build, uploaded as a workflow artifact only.
+# Builds the runtime from the FEFW_GAME_PROFILE secret and publishes a GitHub release for a tag vX.Y.Z:
+#   * called by auto-release.yml after a release PR is merged (a tag pushed by Actions starts no workflow by
+#     itself, so that workflow calls this one with the tag);
+#   * a tag pushed by hand;
+#   * Actions tab -> Release -> Run workflow: with a tag, (re)publishes it; without, uploads an artifact only.
 on:
   push:
     tags: ["v*"]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "Tag to publish (vX.Y.Z); empty = build only"
+        required: false
+        default: ""
+  workflow_call:
+    inputs:
+      tag:
+        required: true
+        type: string
+    secrets:
+      FEFW_GAME_PROFILE:
+        required: true
 
 permissions:
   contents: write
@@ -16,19 +32,20 @@ jobs:
     defaults:
       run:
         shell: bash
+    env:
+      TAG: ${{ inputs.tag || (github.ref_type == 'tag' && github.ref_name || '') }}
     steps:
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0  # tags: the build version must come out as exactly VERSION
+          ref: ${{ inputs.tag || github.ref }}
 
       - name: Read VERSION
         run: |
           v="$(tr -d '[:space:]' < VERSION)"
           echo "VERSION=$v" >> "$GITHUB_ENV"
-          if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "v$v" != "$GITHUB_REF_NAME" ]; then
-            echo "::error::tag $GITHUB_REF_NAME does not match VERSION ($v)"; exit 1
-          fi
-          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+          if [ -n "$TAG" ]; then
+            [ "v$v" = "$TAG" ] || { echo "::error::tag $TAG does not match VERSION ($v)"; exit 1; }
             built="$(python tools/fefw_version.py)"
             [ "$built" = "$v" ] || { echo "::error::build version $built is not the release $v"; exit 1; }
             grep -qF "## [$v]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no '## [$v]' section"; exit 1; }
@@ -92,6 +109,10 @@ jobs:
           cp build/host/Release/version.json LICENSE LEGAL.md THIRD_PARTY_NOTICES.md "$pc/"
           (cd pc && 7z a -tzip "$GITHUB_WORKSPACE/FEFW_RuntimePatcher-pc-$VERSION.zip" FEFW_RuntimePatcher > /dev/null)
           git archive --format=zip --prefix="RuntimePatcher-$VERSION/" -o "RuntimePatcher-$VERSION-src.zip" HEAD
+          # Checksums, so tools that consume releases (and players) can verify the downloads.
+          sha256sum "FEFW_RuntimePatcher-$VERSION.zip" "FEFW_RuntimePatcher-pc-$VERSION.zip" \
+            "RuntimePatcher-$VERSION-src.zip" > SHA256SUMS
+          cat SHA256SUMS
 
       - uses: actions/upload-artifact@v7
         with:
@@ -99,9 +120,10 @@ jobs:
           path: |
             FEFW_RuntimePatcher-${{ env.VERSION }}.zip
             FEFW_RuntimePatcher-pc-${{ env.VERSION }}.zip
+            SHA256SUMS
 
       - name: Release notes
-        if: github.ref_type == 'tag'
+        if: env.TAG != ''
         run: |
           awk -v v="$VERSION" '/^## /{p = ($2 == "[" v "]" || $2 == v)} p' CHANGELOG.md | tail -n +2 > notes.md
           [ -s notes.md ] || echo "See CHANGELOG.md." > notes.md
@@ -119,14 +141,19 @@ jobs:
             echo "### Which RuntimePatcher is newer?"
             echo "Every package has \`FEFW_RuntimePatcher/version.json\`, and the in-game Options > Mods tab and the log show"
             echo "the same version. Keep the highest one. A mod that needs a newer RuntimePatcher is named in the log."
+            echo "Verify downloads with \`SHA256SUMS\` (\`sha256sum -c SHA256SUMS\`)."
           } >> notes.md
 
       - name: Publish
-        if: github.ref_type == 'tag'
+        if: env.TAG != ''
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          pre=""; case "$VERSION" in *-*) pre="--prerelease";; esac
-          gh release create "$GITHUB_REF_NAME" "FEFW_RuntimePatcher-$VERSION.zip" "FEFW_RuntimePatcher-pc-$VERSION.zip" \
-            "RuntimePatcher-$VERSION-src.zip" \
-            --title "RuntimePatcher $VERSION" --notes-file notes.md $pre
+          assets=("FEFW_RuntimePatcher-$VERSION.zip" "FEFW_RuntimePatcher-pc-$VERSION.zip"
+                  "RuntimePatcher-$VERSION-src.zip" SHA256SUMS)
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh release upload "$TAG" "${assets[@]}" --clobber   # re-run: replace the assets
+          else
+            pre=""; case "$VERSION" in *-*) pre="--prerelease";; esac
+            gh release create "$TAG" "${assets[@]}" --title "RuntimePatcher $VERSION" --notes-file notes.md $pre
+          fi

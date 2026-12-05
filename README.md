@@ -202,23 +202,31 @@ DLL's version resource, the load log line and the Options > Mods tab. In code: `
 ([`include/fefw_foundation/version.h`](include/fefw_foundation/version.h)); only `src/version.cpp` sees the full
 string, so a new commit recompiles one file.
 
-To release:
+Releases are automated (`.github/workflows/auto-release.yml`, [`tools/release_pr.py`](tools/release_pr.py)):
 
-1. Bump `VERSION` and move the `Unreleased` notes in [`CHANGELOG.md`](CHANGELOG.md) under a `## [x.y.z]` heading.
-2. Commit, then tag and push: `git tag vx.y.z && git push origin main vx.y.z`.
-3. The Release workflow checks the tag matches `VERSION` (and that the build version is exactly `VERSION`, with a
-   `## [x.y.z]` changelog section), runs the tests, builds the runtime from the `FEFW_GAME_PROFILE` repository
-   secret and publishes a GitHub release with the emulator zip, the PC DLL zip (`-pc-`), the source archive and that
-   version's changelog. Versions like `1.0.0-rc.1` become pre-releases.
+1. Every change adds a line under `## [Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md) (CI asks for it). A change
+   that needs a minor version (new API, new manifest key, behaviour change) also adds `<!-- release: minor -->`
+   there; otherwise the next release is a patch. (`major` = breaking; before 1.0 it bumps the minor number.)
+2. On every push to `main` the Auto release workflow opens or updates the **release PR** `release: vX.Y.Z`
+   (branch `release/next`): `VERSION` bumped and the Unreleased notes moved under `## [X.Y.Z]`.
+3. **Merge the release PR when you want to release.** The workflow then tags `vX.Y.Z` and runs the Release workflow:
+   it checks the tag, `VERSION`, the build version and the changelog section agree, runs the tests, builds the
+   runtime from the `FEFW_GAME_PROFILE` secret and publishes the release: emulator zip, PC DLL zip (`-pc-`), source
+   archive, `SHA256SUMS` and that version's changelog. Versions like `1.0.0-rc.1` become pre-releases.
+
+The emulator zip's `version.json` records `profile_sha256`, the fingerprint of the game profile it was built from
+(`python tools/game_profile.py hash <profile>`), so a consumer can check a release matches its own hooks without the
+profile being published. A manual release still works: bump `VERSION` and the changelog, commit, push a `vX.Y.Z`
+tag. The Release workflow can also be run from the Actions tab (with a tag: re-publish it; without: artifact only).
 
 CI (every push and pull request): host build + unit tests on Windows, Linux and macOS; on Windows, the DLL must
 contain no AVX-512 code and carry its version resource; CMake and Python must compute the same version; Python tool
 tests; `tools/check_public.py` (no absolute game addresses or hard-coded `FEFW_GAME_*` values; with the optional
 `FEFW_PRIVATE_TERMS` repository secret, also a list of private names); and, for pull requests, a CHANGELOG entry.
 
-Before the first release, and after every game update, refresh the secret (see
-[docs/GAME_PROFILE.md](docs/GAME_PROFILE.md)). Running the Release workflow by hand (Actions tab) builds the zip as
-a workflow artifact without publishing anything.
+Before the first release, after every game update and after hook changes, refresh the secret (see
+[docs/GAME_PROFILE.md](docs/GAME_PROFILE.md)); compare `profile_sha256` in the last release with
+`python tools/game_profile.py hash build/nx/game_profile.json` to see whether it is current.
 
 ---
 
