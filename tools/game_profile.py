@@ -87,6 +87,15 @@ def encode(profile):
     return base64.b64encode(zlib.compress(json.dumps(profile, separators=(",", ":")).encode(), 9)).decode()
 
 
+def fingerprint(profile):
+    """sha256 of the profile's content (key order and formatting ignored). Builds record it in version.json as
+    "profile_sha256", so a package can be checked against the hooks it should have been built from without
+    revealing them."""
+    import hashlib
+    text = json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
 def load(spec):
     """Loads a profile from a file path or from encode() output."""
     if os.path.isfile(spec):
@@ -113,8 +122,13 @@ def main():
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("encode", help="print a profile as one line of text for a CI secret")
     c.add_argument("profile")
+    h = sub.add_parser("hash", help="print the profile fingerprint recorded as profile_sha256 in version.json")
+    h.add_argument("profile", help="profile file or encoded text")
     args = ap.parse_args()
-    print(encode(load(args.profile)))
+    if args.cmd == "hash":
+        print(fingerprint(load(args.profile)))
+    else:
+        print(encode(load(args.profile)))
 
 
 if __name__ == "__main__":

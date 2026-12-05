@@ -4,6 +4,17 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+<!-- release: minor -->
+
+### Automated releases
+- Auto release workflow: keeps a release PR (`release: vX.Y.Z`, branch `release/next`) up to date with the
+  Unreleased notes; merging it tags the version and publishes it through the Release workflow. Patch by default,
+  `<!-- release: minor -->` / `major` under Unreleased for bigger bumps (`tools/release_pr.py`).
+- Release workflow: callable with a tag (`workflow_call` / `workflow_dispatch`), re-runs replace the assets of an
+  existing release, and every release ships `SHA256SUMS`.
+- Switch builds record `profile_sha256` in `version.json`: the fingerprint of the game profile they were built from
+  (`tools/game_profile.py hash`), so packagers can check a release matches their hooks.
+
 ### Versions you can compare
 - Every build has a unique version: `0.4.0` at the release tag, `0.4.0+5.gab12cde` for a build 5 commits later
   (`.dirty` with uncommitted changes). `tools/fefw_version.py` and `cmake/FefwVersion.cmake` apply the same rule.

@@ -73,6 +73,8 @@ jobs:
       - name: Version tool
         run: |
           python tests/test_fefw_version.py
+          python tests/test_release_pr.py
+          python tools/release_pr.py next
           python tools/fefw_version.py --json
       - name: VERSION is semver
         run: grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' VERSION
