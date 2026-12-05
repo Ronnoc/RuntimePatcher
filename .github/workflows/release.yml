@@ -69,6 +69,14 @@ jobs:
           cmake --build build/host --config Release --parallel
           ctest --test-dir build/host -C Release --output-on-failure
 
+      # Same gates as CI on main, so a release never waits on (or races) the CI run of its merge commit.
+      - name: Windows DLL is portable and versioned
+        shell: pwsh
+        run: ./tools/check_windows_dll.ps1
+
+      - name: No game addresses or private names
+        run: python tools/check_public.py
+
       # The pinned libc++ headers (tools/fetch_third_party.py) need the matching clang; the runner's LLVM is older.
       - name: Cache LLVM
         id: llvm-cache

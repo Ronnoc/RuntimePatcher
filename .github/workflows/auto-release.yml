@@ -6,7 +6,9 @@ name: Auto release
 #   * otherwise, when CHANGELOG.md has notes under "## [Unreleased]": open or update the release PR
 #     (branch release/next: VERSION bump + CHANGELOG move, see tools/release_pr.py). Merging that PR releases.
 # Needs Settings > Actions > General > "Allow GitHub Actions to create and approve pull requests".
-# The release PR is opened by GITHUB_TOKEN, so CI does not run on it; it runs on main after the merge.
+# The release PR is opened by github-actions[bot]: its CI run waits for approval and shows as failed when it
+# expires or the PR is merged first. That is expected: the PR only moves CHANGELOG notes and bumps VERSION, and
+# release.yml runs the tests, the DLL check and check_public before it publishes.
 on:
   push:
     branches: [main]
