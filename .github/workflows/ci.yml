@@ -13,20 +13,52 @@ jobs:
       fail-fast: false
       matrix:
         os: [windows-latest, ubuntu-latest, macos-latest]
+    defaults:
+      run:
+        shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # tags, for the build version (tools/fefw_version.py)
       - name: Configure
         run: cmake -S . -B build/host -DCMAKE_BUILD_TYPE=Release
       - name: Build
         run: cmake --build build/host --config Release --parallel
       - name: Unit tests
         run: ctest --test-dir build/host -C Release --output-on-failure
+      - name: CMake and Python agree on the build version
+        run: |
+          py=$(python3 tools/fefw_version.py 2>/dev/null || python tools/fefw_version.py)
+          cm=$(sed -n 's/.*"version": "\(.*\)".*/\1/p' build/host/version.json)
+          echo "python: $py  cmake: $cm"
+          [ "$py" = "$cm" ]
+
+      # The redistributed DLL must run on any x86-64 PC (no AVX-512 code outside the CRT's runtime dispatch) and carry
+      # its version: version.json next to it and a VERSIONINFO resource (Explorer > Properties > Details).
+      - name: Windows DLL is portable and versioned
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $dll = "build/host/Release/fefw_runtime_patcher.dll"
+          if (-not (Test-Path $dll)) { throw "missing $dll" }
+          if (-not (Test-Path "build/host/Release/version.json")) { throw "missing version.json next to the DLL" }
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
+          $zmm = (& $dumpbin.FullName /nologo /disasm $dll | Select-String -SimpleMatch "zmm").Count
+          Write-Host "zmm instructions: $zmm"
+          if ($zmm -gt 0) { throw "AVX-512 code in the DLL (see README: PC recompilation runtimes)" }
+          $want = (Get-Content build/host/version.json | ConvertFrom-Json).version
+          $have = (Get-Item $dll).VersionInfo.ProductVersion
+          Write-Host "VERSIONINFO: $have"
+          if ($have -ne $want) { throw "DLL ProductVersion '$have' != version.json '$want'" }
 
   tools:
     name: Python tools
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
       - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
@@ -38,5 +70,46 @@ jobs:
           python tools/nso_tool.py --help > /dev/null
           python tools/npdm_patcher.py --help > /dev/null
           python tests/test_npdm_patcher.py
+      - name: Version tool
+        run: |
+          python tests/test_fefw_version.py
+          python tools/fefw_version.py --json
       - name: VERSION is semver
         run: grep -Eq '^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$' VERSION
+
+  public:
+    name: No game data in the public repo
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Whole tree
+        env:
+          # Optional repository secret: comma-separated private names. Not passed to pull requests from forks.
+          FEFW_PRIVATE_TERMS: ${{ secrets.FEFW_PRIVATE_TERMS }}
+        run: python3 tools/check_public.py
+      - name: Lines added by this pull request
+        if: github.event_name == 'pull_request'
+        env:
+          FEFW_PRIVATE_TERMS: ${{ secrets.FEFW_PRIVATE_TERMS }}
+        run: python3 tools/check_public.py --diff "origin/${{ github.base_ref }}"
+
+  changelog:
+    name: CHANGELOG updated
+    if: github.event_name == 'pull_request' && !contains(github.event.pull_request.labels.*.name, 'no-changelog')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - name: Code changes come with a CHANGELOG entry
+        run: |
+          changed=$(git diff --name-only "origin/${{ github.base_ref }}...HEAD")
+          echo "$changed"
+          if echo "$changed" | grep -Eq '^(src|include|nx|dll|cmake)/|^CMakeLists\.txt$|^tools/.*\.py$'; then
+            if ! echo "$changed" | grep -qx 'CHANGELOG.md'; then
+              echo "::error::Add a line under '## [Unreleased]' in CHANGELOG.md (or label the PR no-changelog)."
+              exit 1
+            fi
+          fi

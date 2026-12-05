@@ -20,6 +20,7 @@
 
 #include "fefw_foundation/plugin_host_core.h"
 #include "fefw_foundation/vfs_overlay.h"
+#include "fefw_foundation/version.h"
 #include "nxmod_abi.h"
 #include "nxmod_host_abi.h"
 
@@ -905,7 +906,7 @@ NXMOD_EXPORT int nxmod_early(const NxModApi* api, const char* mod_dir) {
     set_settings_path_from_mod_dir(mod_dir);
     if (!api || api->version < NXMOD_MIN_VERSION || api->size < sizeof(NxModApi)) return 1;
     g_api = api;
-    logf(2, "FEFW RuntimePatcher %s", FEFW_VERSION);
+    logf(2, "FEFW RuntimePatcher %s", fefw_foundation::runtime_version());
 
     g_overlays.clear();
     for (uint32_t i = 0, n = api->mod_count(); i < n; ++i) {
@@ -922,6 +923,8 @@ NXMOD_EXPORT int nxmod_early(const NxModApi* api, const char* mod_dir) {
         return 1;
     }
     for (const auto& id : g_plan->applied_mods) logf(2, "  mod: %s", id.c_str());
+    for (const auto& w : g_plan->runtime_warnings) logf(1, "%s", w.c_str());
+    fefw_foundation::publish_runtime_notice(*g_plan);
     if (g_plan->applied_mods.empty()) {
         logf(2, "no RuntimePatcher mods installed");
         return 0;
@@ -1064,6 +1067,7 @@ NXMOD_EXPORT const FefwApi* fefw_nxmod_host_attach(const NxModApi* nx_api, const
                                             has_header_fields ? g_slot_config_header_pane : 0,
                                             has_fixed_pos ? g_slot_config_is_fixed_pos : 0)) {
                 if (g_config_tab_hook_state < 0) g_config_tab_hook_state = 0;
+                g_menu_host.register_runtime_info_row();
             }
         }
     }

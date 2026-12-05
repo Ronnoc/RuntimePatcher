@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: MIT
 // FEFW RuntimePatcher — Universal Virtual RomFS Table Overlay Engine
 #include "fefw_foundation/vfs_overlay.h"
+#include "fefw_foundation/version.h"
+
+#include <cstdio>
 
 #include <algorithm>
 #include <cctype>
@@ -1435,6 +1438,18 @@ struct VfsOverlayPlan::Impl {
 };
 
 bool VfsOverlayPlan::targets(const std::string& vpath) const { return target_paths.count(vpath) != 0; }
+
+void publish_runtime_notice(const VfsOverlayPlan& plan) {
+    if (plan.runtime_too_old_count <= 0) {
+        set_runtime_notice(nullptr);
+        return;
+    }
+    char buf[64];
+    std::snprintf(buf, sizeof(buf), plan.runtime_too_old_count == 1 ? "%d mod needs a newer version"
+                                                                    : "%d mods need a newer version",
+                  plan.runtime_too_old_count);
+    set_runtime_notice(buf);
+}
 VfsOverlayPlan::~VfsOverlayPlan() { delete impl; }
 
 bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
@@ -1444,6 +1459,8 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
     (void)err;
     plan.applied_mods.clear();
     plan.target_paths.clear();
+    plan.runtime_warnings.clear();
+    plan.runtime_too_old_count = 0;
     delete plan.impl;
     plan.impl = new VfsOverlayPlan::Impl();
     auto& I = *plan.impl;
@@ -1456,6 +1473,23 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
     std::set<std::string> seen_ids;
     for (const auto& ov : overlay_dirs) {
         discover_mods_in_overlay(ov, I.mods, seen_ids);
+    }
+    for (const auto& m : I.mods) {
+        const std::string need = m.manifest.str_or("requires_runtime");
+        if (need.empty()) continue;
+        switch (check_runtime_requirement(need)) {
+            case RuntimeRequirement::Ok:
+                break;
+            case RuntimeRequirement::TooOld:
+                ++plan.runtime_too_old_count;
+                plan.runtime_warnings.push_back("mod " + m.id + " requires RuntimePatcher " + need + ", this is " +
+                                                runtime_version() + ": update RuntimePatcher");
+                break;
+            case RuntimeRequirement::Invalid:
+                plan.runtime_warnings.push_back("mod " + m.id + ": unreadable requires_runtime \"" + need +
+                                                "\" (expected e.g. \">=0.4.0\")");
+                break;
+        }
     }
     const auto& mods = I.mods;
     auto& touches_job = I.touches_job;

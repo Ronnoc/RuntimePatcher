@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // FEFW RuntimePatcher — platform-independent plugin host core (System menu service + settings store).
 #include "fefw_foundation/plugin_host_core.h"
+#include "fefw_foundation/version.h"
 
 #include <cstdio>
 #include <cstdlib>
@@ -540,6 +541,19 @@ int MenuHost::register_config_tab_provider(int order, FefwMenuProviderFn fn, voi
 }
 
 bool MenuHost::has_config_tab_providers() const { return atomic_load_acq(&config_tab_provider_count_) > 0; }
+
+int MenuHost::register_runtime_info_row() {
+    static const FefwMenuEntry kInfoEntry = {[](void*, void*) -> const char* { return runtime_info_text(); },
+                                             nullptr, nullptr};
+    auto provider = [](void* user, void* menu) {
+        auto* host = static_cast<MenuHost*>(user);
+        if (!host->config_header_ready_ || !host->add_config_header(menu, &kInfoEntry)) host->add_entry(menu, &kInfoEntry);
+    };
+    if (runtime_row_registered_) return 1;  // hosts may re-run init_config_tab
+    const int ok = register_config_tab_provider(0x7FFFFFFF, provider, this);  // last: after every plugin's rows
+    if (ok) runtime_row_registered_ = true;
+    return ok;
+}
 
 int MenuHost::register_menu_closed_callback(FefwMenuClosedFn fn, void* user) {
     if (!fn) return 0;

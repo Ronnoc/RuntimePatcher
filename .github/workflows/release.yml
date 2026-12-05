@@ -18,6 +18,8 @@ jobs:
         shell: bash
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0  # tags: the build version must come out as exactly VERSION
 
       - name: Read VERSION
         run: |
@@ -25,6 +27,11 @@ jobs:
           echo "VERSION=$v" >> "$GITHUB_ENV"
           if [ "$GITHUB_REF_TYPE" = "tag" ] && [ "v$v" != "$GITHUB_REF_NAME" ]; then
             echo "::error::tag $GITHUB_REF_NAME does not match VERSION ($v)"; exit 1
+          fi
+          if [ "$GITHUB_REF_TYPE" = "tag" ]; then
+            built="$(python tools/fefw_version.py)"
+            [ "$built" = "$v" ] || { echo "::error::build version $built is not the release $v"; exit 1; }
+            grep -qF "## [$v]" CHANGELOG.md || { echo "::error::CHANGELOG.md has no '## [$v]' section"; exit 1; }
           fi
 
       - name: Check secret
@@ -78,12 +85,20 @@ jobs:
           pkg="$(echo out/release/emulator_ready/*)"
           cp LICENSE LEGAL.md THIRD_PARTY_NOTICES.md "$pkg/FEFW_RuntimePatcher/"
           (cd "$pkg" && 7z a -tzip "$GITHUB_WORKSPACE/FEFW_RuntimePatcher-$VERSION.zip" FEFW_RuntimePatcher > /dev/null)
+          # PC recompilation runtimes: the DLL from the unit-test build (generic x86-64, see README).
+          pc="pc/FEFW_RuntimePatcher"
+          mkdir -p "$pc/exefs"
+          cp build/host/Release/fefw_runtime_patcher.dll "$pc/exefs/"
+          cp build/host/Release/version.json LICENSE LEGAL.md THIRD_PARTY_NOTICES.md "$pc/"
+          (cd pc && 7z a -tzip "$GITHUB_WORKSPACE/FEFW_RuntimePatcher-pc-$VERSION.zip" FEFW_RuntimePatcher > /dev/null)
           git archive --format=zip --prefix="RuntimePatcher-$VERSION/" -o "RuntimePatcher-$VERSION-src.zip" HEAD
 
       - uses: actions/upload-artifact@v7
         with:
           name: FEFW_RuntimePatcher-${{ env.VERSION }}
-          path: FEFW_RuntimePatcher-${{ env.VERSION }}.zip
+          path: |
+            FEFW_RuntimePatcher-${{ env.VERSION }}.zip
+            FEFW_RuntimePatcher-pc-${{ env.VERSION }}.zip
 
       - name: Release notes
         if: github.ref_type == 'tag'
@@ -97,6 +112,13 @@ jobs:
             echo "\`FEFW_RuntimePatcher\` in the emulator's add-on list. Eden (game started from an exefs folder): also"
             echo "copy \`FEFW_RuntimePatcher/exefs/subsdk9\` into the game's exefs folder, next to \`main\`. Atmosphere: put"
             echo "the add-on's \`exefs\` in \`atmosphere/contents/<title id>/exefs/\`. Built for one game version; see the README."
+            echo
+            echo "PC recompilation runtimes: unzip \`FEFW_RuntimePatcher-pc-$VERSION.zip\` into the runtime's mods folder"
+            echo "(\`<mods>/FEFW_RuntimePatcher/exefs/fefw_runtime_patcher.dll\`)."
+            echo
+            echo "### Which RuntimePatcher is newer?"
+            echo "Every package has \`FEFW_RuntimePatcher/version.json\`, and the in-game Options > Mods tab and the log show"
+            echo "the same version. Keep the highest one. A mod that needs a newer RuntimePatcher is named in the log."
           } >> notes.md
 
       - name: Publish
@@ -105,5 +127,6 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           pre=""; case "$VERSION" in *-*) pre="--prerelease";; esac
-          gh release create "$GITHUB_REF_NAME" "FEFW_RuntimePatcher-$VERSION.zip" "RuntimePatcher-$VERSION-src.zip" \
+          gh release create "$GITHUB_REF_NAME" "FEFW_RuntimePatcher-$VERSION.zip" "FEFW_RuntimePatcher-pc-$VERSION.zip" \
+            "RuntimePatcher-$VERSION-src.zip" \
             --title "RuntimePatcher $VERSION" --notes-file notes.md $pre

@@ -1,0 +1,9 @@
+{
+  "name": "FEFW RuntimePatcher",
+  "version": "@FEFW_VERSION_FULL@",
+  "release": "@FEFW_VERSION_RELEASE@",
+  "commit": @FEFW_VERSION_COMMIT_JSON@,
+  "dirty": @FEFW_VERSION_DIRTY_JSON@,
+  "platform": "pc",
+  "built_utc": "@FEFW_BUILT_UTC@"
+}

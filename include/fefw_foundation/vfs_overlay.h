@@ -34,6 +34,10 @@ struct VfsOverlayResult {
 // building only needs the base files).
 struct VfsOverlayPlan {
     std::vector<std::string> applied_mods;
+    // Mods whose manifest "requires_runtime" (e.g. ">=0.5.0") is newer than this RuntimePatcher, or unreadable:
+    // one message per mod. The mods are still applied; hosts log these and show them in the Options "Mods" tab.
+    std::vector<std::string> runtime_warnings;
+    int runtime_too_old_count = 0;
     std::set<std::string> target_paths;  // virtual paths synthesize_vfs_file() can build
     struct Impl;
     Impl* impl = nullptr;  // owned (no shared_ptr: the Switch runtime has no libc++ shared-count support)
@@ -86,6 +90,9 @@ bool apply_vfs_overlays(const std::vector<std::string>& overlay_dirs,
                         std::string* err = nullptr);
 
 // First pass: discover mods under `overlay_dirs` (through `host_fs`) and collect their patches.
+// Sets the RuntimePatcher row notice (version.h) from plan.runtime_too_old_count, e.g. "2 mods need a newer version".
+void publish_runtime_notice(const VfsOverlayPlan& plan);
+
 bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
                        const HostFs& host_fs,
                        VfsOverlayPlan& plan,
