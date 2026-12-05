@@ -1,6 +1,7 @@
 # FEFW RuntimePatcher
 
 [![CI](https://github.com/Ronnoc/RuntimePatcher/actions/workflows/ci.yml/badge.svg)](https://github.com/Ronnoc/RuntimePatcher/actions/workflows/ci.yml)
+[![Latest release](https://img.shields.io/github/v/release/Ronnoc/RuntimePatcher?sort=semver)](https://github.com/Ronnoc/RuntimePatcher/releases/latest)
 
 A runtime data patcher for **_Fire Emblem: Fortune's Weave_** on Switch 2 emulators (Eden / Citron).
 
@@ -16,6 +17,24 @@ declarative deltas instead of whole replacement `GameData/*.bin`, `Msg/*/*.msbt.
 Download `FEFW_RuntimePatcher-<version>.zip` from [Releases](https://github.com/Ronnoc/RuntimePatcher/releases),
 unzip it into `<emulator>/load/<title id>/` and enable `FEFW_RuntimePatcher` in the emulator's add-on list.
 Each release is built for one game version (noted in the release); other versions need a source build.
+PC recompilation runtimes: use `FEFW_RuntimePatcher-pc-<version>.zip` (see [PC recompilation runtimes](#pc-recompilation-runtimes-dll)).
+
+### Which RuntimePatcher do I have?
+
+Several mod packages may bring their own copy of RuntimePatcher. Only one can be installed, so keep the **newest**:
+
+- `FEFW_RuntimePatcher/version.json` in every package (`"version"`, plus the git `"commit"` it was built from);
+- in game: the last row of Options > **Mods** reads `RuntimePatcher 0.4.0`;
+- Windows: right-click `fefw_runtime_patcher.dll` > Properties > Details > Product version;
+- the log: `[FEFW] RuntimePatcher 0.4.0 (NRO) loaded` (Switch) or `FEFW RuntimePatcher 0.4.0` (PC).
+
+Compare the part before `+`: `0.4.1` is newer than `0.4.0+12.gab12cde`, which is newer than `0.4.0`. A version like
+`0.4.0+12.gab12cde` is a build made 12 commits after the 0.4.0 release (`.dirty`: with uncommitted local changes).
+Releases are backwards compatible with mods made for older ones, so the newest version is always the right choice.
+If a mod needs a newer RuntimePatcher than the installed one, the Mods tab row says
+`RuntimePatcher 0.4.0 (1 mod needs a newer version)` and the log names the mod and the version it needs.
+
+To hear about new releases: on GitHub, **Watch > Custom > Releases**.
 
 ## Features
 
@@ -155,18 +174,47 @@ a hooks file, or from a saved profile: see [docs/GAME_PROFILE.md](docs/GAME_PROF
 
 ---
 
+## For mod authors
+
+- **Depend on RuntimePatcher, don't fork it.** Link the [latest release](https://github.com/Ronnoc/RuntimePatcher/releases/latest)
+  from your mod page and say which version you need. If you bundle it, ship the release zip's `FEFW_RuntimePatcher`
+  folder unchanged (with its `version.json`), so players can compare copies.
+- **Declare the version you need** in your mod's manifest (`romfs/GameData/Classes/<id>.json` or `manifest.json`):
+  ```json
+  { "id": "my_mod", "requires_runtime": ">=0.4.0", ... }
+  ```
+  An older RuntimePatcher still applies the mod but names it in the log and in the Options > Mods tab row, so
+  players know to update. `"0.4.0"` means the same as `">=0.4.0"`. Plugins (`.nro` / `.dll`) are checked by the
+  plugin API version instead (`FEFW_PLUGIN_API_VERSION`).
+- **Building your own DLL?** Target generic x86-64 (see [PC recompilation runtimes](#pc-recompilation-runtimes-dll)),
+  or use the release's `FEFW_RuntimePatcher-pc-<version>.zip`.
+- Fixes and features are welcome as pull requests. CI checks that game-specific values stay in the private game
+  profile (`tools/check_public.py`) and that code changes add a line to [`CHANGELOG.md`](CHANGELOG.md) under
+  `Unreleased` (label a PR `no-changelog` for docs/CI-only changes).
+
 ## Versioning and releases
 
-The version lives in [`VERSION`](VERSION) ([SemVer](https://semver.org/)). It is compiled into the runtime and
-shown in its load log line (`[FEFW] RuntimePatcher 0.2.0 (NRO) loaded`).
+The release version lives in [`VERSION`](VERSION) ([SemVer](https://semver.org/)). The build version adds
+`git describe` ([`tools/fefw_version.py`](tools/fefw_version.py), mirrored by [`cmake/FefwVersion.cmake`](cmake/FefwVersion.cmake)):
+`0.4.0` at the `v0.4.0` tag, `0.4.0+5.gab12cde` five commits later, `.dirty` with uncommitted changes, and plain
+`VERSION` for a build without git (the source zip). Every build writes it to `version.json` next to the runtime, the
+DLL's version resource, the load log line and the Options > Mods tab. In code: `fefw_foundation::runtime_version()`
+([`include/fefw_foundation/version.h`](include/fefw_foundation/version.h)); only `src/version.cpp` sees the full
+string, so a new commit recompiles one file.
 
 To release:
 
 1. Bump `VERSION` and move the `Unreleased` notes in [`CHANGELOG.md`](CHANGELOG.md) under a `## [x.y.z]` heading.
 2. Commit, then tag and push: `git tag vx.y.z && git push origin main vx.y.z`.
-3. The Release workflow checks the tag matches `VERSION`, runs the tests, builds the runtime from the
-   `FEFW_GAME_PROFILE` repository secret and publishes a GitHub release with the runtime zip, the source archive
-   and that version's changelog. Versions like `1.0.0-rc.1` become pre-releases.
+3. The Release workflow checks the tag matches `VERSION` (and that the build version is exactly `VERSION`, with a
+   `## [x.y.z]` changelog section), runs the tests, builds the runtime from the `FEFW_GAME_PROFILE` repository
+   secret and publishes a GitHub release with the emulator zip, the PC DLL zip (`-pc-`), the source archive and that
+   version's changelog. Versions like `1.0.0-rc.1` become pre-releases.
+
+CI (every push and pull request): host build + unit tests on Windows, Linux and macOS; on Windows, the DLL must
+contain no AVX-512 code and carry its version resource; CMake and Python must compute the same version; Python tool
+tests; `tools/check_public.py` (no absolute game addresses or hard-coded `FEFW_GAME_*` values; with the optional
+`FEFW_PRIVATE_TERMS` repository secret, also a list of private names); and, for pull requests, a CHANGELOG entry.
 
 Before the first release, and after every game update, refresh the secret (see
 [docs/GAME_PROFILE.md](docs/GAME_PROFILE.md)). Running the Release workflow by hand (Actions tab) builds the zip as

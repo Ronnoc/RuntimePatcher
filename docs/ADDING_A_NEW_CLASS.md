@@ -75,6 +75,8 @@ Game addresses come from the game profile (your game files + a hooks file, or a 
    ```
 2. Edit `manifest.json`:
    - `id` (lowercase, unique; becomes package `FEFW_<Id>_Mod` and `romfs/GameData/Classes/<id>.json`), `enabled: true`.
+   - `requires_runtime` (optional, e.g. `">=0.4.0"`): the oldest RuntimePatcher the mod works with. An older one
+     still applies the mod but names it in the log and the Options > Mods tab row (see README: For mod authors).
    - `classes[]` — one entry per class row (a mounted class needs its dismounted row too):
      - `key` new `JID_…` (unique), `clone_base` existing `JID_…` row to clone, `name_id`/`help_id` (`MJID_…`).
      - `rank`, `system` (weapon line), `gender`, `movement_type`, `mount_rid`, `dismount_target`.

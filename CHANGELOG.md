@@ -4,6 +4,28 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+### Versions you can compare
+- Every build has a unique version: `0.4.0` at the release tag, `0.4.0+5.gab12cde` for a build 5 commits later
+  (`.dirty` with uncommitted changes). `tools/fefw_version.py` and `cmake/FefwVersion.cmake` apply the same rule.
+- Packages carry `FEFW_RuntimePatcher/version.json` (version, release, commit, dirty, platform, build time); the
+  Windows DLL has a version resource (Explorer > Properties > Details).
+- The last row of the in-game Options > Mods tab shows `RuntimePatcher <version>`, and the load log prints the full
+  version on Switch and PC.
+- Mod manifests can declare `"requires_runtime": ">=0.4.0"`. An older RuntimePatcher still applies the mod, logs a
+  warning naming it and adds "(1 mod needs a newer version)" to the Mods tab row.
+- New API: `fefw_foundation::runtime_version()` and `check_runtime_requirement()` (`version.h`),
+  `VfsOverlayPlan::runtime_warnings`, `MenuHost::register_runtime_info_row()`. `FEFW_VERSION` stays the plain
+  release (`VERSION`); only `src/version.cpp` sees the full build version.
+
+### Releases and CI
+- Releases also publish `FEFW_RuntimePatcher-pc-<version>.zip` (the generic x86-64 DLL), check that the build
+  version is exactly `VERSION` and that `CHANGELOG.md` has its section, and say how to tell which copy is newer.
+- CI: Windows DLL must have no AVX-512 code and carry its version resource; CMake and Python must agree on the
+  version; `tests/test_fefw_version.py`; `tools/check_public.py` keeps absolute game addresses, hard-coded
+  `FEFW_GAME_*` values and (optional secret `FEFW_PRIVATE_TERMS`) private names out of the repository; pull
+  requests that change code must add a CHANGELOG line (label `no-changelog` to skip).
+- README: "Which RuntimePatcher do I have?" and "For mod authors" sections, latest-release badge.
+
 ## [0.4.0]
 
 Plugin API changes in this release: rebuild and redeploy plugins together with the runtime.

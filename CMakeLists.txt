@@ -4,8 +4,11 @@ if(NOT DEFINED CMAKE_MSVC_RUNTIME_LIBRARY)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-file(STRINGS "${CMAKE_CURRENT_LIST_DIR}/VERSION" FEFW_VERSION LIMIT_COUNT 1)
+include("${CMAKE_CURRENT_LIST_DIR}/cmake/FefwVersion.cmake")
+fefw_compute_version("${CMAKE_CURRENT_LIST_DIR}")
+string(REGEX MATCH "^[0-9]+\.[0-9]+\.[0-9]+" FEFW_VERSION "${FEFW_VERSION_RELEASE}")
 project(fefw_class_foundation VERSION ${FEFW_VERSION} LANGUAGES C CXX)
+message(STATUS "FEFW RuntimePatcher ${FEFW_VERSION_FULL}")
 
 if(MSVC)
     add_compile_options(/utf-8)
@@ -33,10 +36,14 @@ add_library(fefw_class_foundation STATIC
     src/bntx_patcher.cpp
     src/vfs_overlay.cpp
     src/plugin_host_core.cpp
+    src/version.cpp
 )
 
 set_target_properties(fefw_class_foundation PROPERTIES POSITION_INDEPENDENT_CODE ON)
-target_compile_definitions(fefw_class_foundation PUBLIC FEFW_VERSION="${FEFW_VERSION}")
+# FEFW_VERSION is the release (VERSION); the full build version (0.4.0+5.gab12cde) only reaches src/version.cpp,
+# so a new commit recompiles that one file. Read it with fefw_foundation::runtime_version().
+target_compile_definitions(fefw_class_foundation PUBLIC FEFW_VERSION="${FEFW_VERSION_RELEASE}")
+set_source_files_properties(src/version.cpp PROPERTIES COMPILE_DEFINITIONS "FEFW_VERSION_FULL=\"${FEFW_VERSION_FULL}\"")
 target_include_directories(fefw_class_foundation PUBLIC
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
@@ -87,6 +94,34 @@ if(FEFW_BUILD_NXMOD_DLL)
     add_library(fefw_runtime_patcher SHARED dll/nxmod_runtime_patcher.cpp)
     target_link_libraries(fefw_runtime_patcher PRIVATE fefw_class_foundation)
     set_target_properties(fefw_runtime_patcher PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
+
+    # Version shown in Explorer (Properties > Details) and version.json next to the DLL for packaging.
+    include(CheckLanguage)
+    check_language(RC)
+    if(WIN32 AND CMAKE_RC_COMPILER)
+        enable_language(RC)
+        set(FEFW_VERSION_RC_COMMITS ${FEFW_VERSION_COMMITS})
+        if(FEFW_VERSION_RC_COMMITS LESS 0 OR FEFW_VERSION_RC_COMMITS GREATER 65535)
+            set(FEFW_VERSION_RC_COMMITS 0)
+        endif()
+        configure_file(dll/version.rc.in "${CMAKE_CURRENT_BINARY_DIR}/fefw_runtime_patcher_version.rc" @ONLY)
+        target_sources(fefw_runtime_patcher PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/fefw_runtime_patcher_version.rc")
+    endif()
+    string(TIMESTAMP FEFW_BUILT_UTC "%Y-%m-%dT%H:%M:%SZ" UTC)
+    if(FEFW_VERSION_DIRTY)
+        set(FEFW_VERSION_DIRTY_JSON true)
+    else()
+        set(FEFW_VERSION_DIRTY_JSON false)
+    endif()
+    if(FEFW_VERSION_COMMIT)
+        set(FEFW_VERSION_COMMIT_JSON "\"${FEFW_VERSION_COMMIT}\"")
+    else()
+        set(FEFW_VERSION_COMMIT_JSON null)
+    endif()
+    configure_file(dll/version.json.in "${CMAKE_CURRENT_BINARY_DIR}/version.json" @ONLY NEWLINE_STYLE LF)
+    add_custom_command(TARGET fefw_runtime_patcher POST_BUILD
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${CMAKE_CURRENT_BINARY_DIR}/version.json"
+                "$<TARGET_FILE_DIR:fefw_runtime_patcher>/version.json")
 endif()
 
 option(FEFW_RUNTIME_BUILD_TESTS "Build the runtime unit tests" ${PROJECT_IS_TOP_LEVEL})

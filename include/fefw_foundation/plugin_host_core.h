@@ -174,6 +174,9 @@ public:
                                         int item_order, const char* item_key, FefwMenuProviderFn fn, void* user);
     int register_config_tab_provider(int order, FefwMenuProviderFn fn, void* user);
     bool has_config_tab_providers() const;
+    // Adds "RuntimePatcher <version>" (plus any notice, see version.h) as the last row of the Options "Mods" tab:
+    // a section header when the game profile supports headers, otherwise a plain row. Call after init_config_tab.
+    int register_runtime_info_row();
     int register_menu_closed_callback(FefwMenuClosedFn fn, void* user);
 
     void* add_entry(void* menu, const FefwMenuEntry* entry);
@@ -264,6 +267,7 @@ private:
     bool ready_ = false;
     bool config_tab_ready_ = false;
     bool config_header_ready_ = false;
+    bool runtime_row_registered_ = false;
 
     MenuProvider menu_providers_[kMaxCallbacks]{};
     volatile int menu_provider_count_ = 0;

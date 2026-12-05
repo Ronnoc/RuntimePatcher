@@ -181,8 +181,10 @@ uintptr_t main_base() {
             ccfg.vt_is_fixed_pos = FEFW_GAME_VT_IS_FIXED_POS;
             fixed_pos_slot = reinterpret_cast<uint64_t>(&item_config_is_fixed_pos);
 #endif
-            g_menu_host.init_config_tab(ccfg, reinterpret_cast<uint64_t>(&item_config_set_pane), header_slot,
-                                        fixed_pos_slot);
+            if (g_menu_host.init_config_tab(ccfg, reinterpret_cast<uint64_t>(&item_config_set_pane), header_slot,
+                                            fixed_pos_slot)) {
+                g_menu_host.register_runtime_info_row();
+            }
         }
 #endif
     }

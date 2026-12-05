@@ -11,6 +11,7 @@
 #include "fefw_foundation/msbt_patcher.h"
 #include "fefw_foundation/plugin_host_core.h"
 #include "fefw_foundation/vfs_overlay.h"
+#include "fefw_foundation/version.h"
 
 using namespace fefw_foundation;
 
@@ -2232,6 +2233,72 @@ static void test_v13_bntx_swizzle_and_replace() {
     CHECK(sw_bc7.size() == 2048u);
 }
 
+static void test_runtime_version_and_requirements() {
+    // Versions: leading X.Y.Z only; "+build" / "-pre" suffixes ignored, 'v' prefix accepted.
+    SemVer v;
+    CHECK(parse_semver("0.4.0", v) && v.major == 0 && v.minor == 4 && v.patch == 0);
+    CHECK(parse_semver("v1.12.3+5.gab12cde.dirty", v) && v.major == 1 && v.minor == 12 && v.patch == 3);
+    CHECK(parse_semver("2.0.0-rc.1", v) && v.major == 2);
+    CHECK(!parse_semver("0.4", v));
+    CHECK(!parse_semver("abc", v));
+    CHECK(!parse_semver("0.4.0x", v));
+    CHECK(parse_semver(runtime_version(), v));  // the compiled-in version is valid semver
+
+    CHECK(check_runtime_requirement(">=0.4.0", "0.4.0") == RuntimeRequirement::Ok);
+    CHECK(check_runtime_requirement("0.4.0", "0.4.0+5.gab12cde") == RuntimeRequirement::Ok);  // dev build after 0.4.0
+    CHECK(check_runtime_requirement(">= 0.3.9", "0.4.0") == RuntimeRequirement::Ok);
+    CHECK(check_runtime_requirement(">=0.4.1", "0.4.0+9.gab12cde") == RuntimeRequirement::TooOld);
+    CHECK(check_runtime_requirement(">=1.0.0", "0.10.0") == RuntimeRequirement::TooOld);
+    CHECK(check_runtime_requirement(">=0.10.0", "0.9.9") == RuntimeRequirement::TooOld);
+    CHECK(check_runtime_requirement("latest", "0.4.0") == RuntimeRequirement::Invalid);
+    CHECK(check_runtime_requirement(">=0.4.0", "dev") == RuntimeRequirement::Ok);  // unknown own version: no warning
+
+    // Plan: one mod too new for this runtime, one fine, one unreadable; all still applied.
+    std::map<std::string, std::vector<uint8_t>> files;
+    auto put = [&](const std::string& p, const std::string& s) { files[p] = std::vector<uint8_t>(s.begin(), s.end()); };
+    put("/mod/GameData/Classes/future.json", R"({"id":"future","requires_runtime":">=999.0.0"})");
+    put("/mod/GameData/Classes/fine.json", R"({"id":"fine","requires_runtime":">=0.0.1"})");
+    put("/mod/GameData/Classes/typo.json", R"({"id":"typo","requires_runtime":"newest"})");
+    std::map<std::string, std::vector<HostDirEntry>> dirs;
+    dirs["/mod/GameData/Classes"] = {{"fine.json", false}, {"future.json", false}, {"typo.json", false}};
+    HostFs fs;
+    fs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+        auto it = files.find(p);
+        if (it == files.end()) return false;
+        out = it->second;
+        return true;
+    };
+    fs.list_dir = [&](const std::string& d, std::vector<HostDirEntry>& out) {
+        auto it = dirs.find(d);
+        if (it == dirs.end()) return false;
+        out = it->second;
+        return true;
+    };
+    VfsOverlayPlan plan;
+    std::string err;
+    CHECK(plan_vfs_overlays({"/mod"}, fs, plan, &err));
+    CHECK(plan.applied_mods.size() == 3);
+    CHECK(plan.runtime_too_old_count == 1);
+    CHECK(plan.runtime_warnings.size() == 2);
+    bool saw_future = false, saw_typo = false;
+    for (const auto& w : plan.runtime_warnings) {
+        saw_future |= w.find("future") != std::string::npos && w.find(">=999.0.0") != std::string::npos;
+        saw_typo |= w.find("typo") != std::string::npos && w.find("unreadable") != std::string::npos;
+    }
+    CHECK(saw_future && saw_typo);
+
+    // Options "Mods" tab row text
+    publish_runtime_notice(plan);
+    const std::string info = runtime_info_text();
+    CHECK(info == std::string("RuntimePatcher ") + runtime_version() + " (1 mod needs a newer version)");
+    set_runtime_notice(nullptr);
+    CHECK(std::string(runtime_info_text()) == std::string("RuntimePatcher ") + runtime_version());
+
+    // The row needs a ready config tab; without one registration fails cleanly.
+    MenuHost host;
+    CHECK(host.register_runtime_info_row() == 0);
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -2260,6 +2327,7 @@ int main() {
     test_v13_table_ops_and_column_ops();
     test_v13_stage0_alias_and_script_data_discovery();
     test_v13_bntx_swizzle_and_replace();
+    test_runtime_version_and_requirements();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }
