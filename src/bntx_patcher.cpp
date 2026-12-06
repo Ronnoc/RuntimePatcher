@@ -590,12 +590,14 @@ std::vector<uint8_t> serialize_bntx_raw(ParsedBntx& doc) {
         put_s64(tex_name_dict_bytes, get_pos_from_idx(s_idx));
     }
 
+    // Each _DIC node is 16 bytes: {u32 ref, u16 left, u16 right, s64 key_ptr}.
+    // Starting at node 0's key_ptr (dict_pos + 16), each node has 1 pointer + 1 8-byte pad.
     rpos = static_cast<uint32_t>(dict_pos + 16);
     rcount = total_tex + 1;
     while (rcount > 0) {
-        uint8_t step = static_cast<uint8_t>(std::min<uint32_t>(rcount, 0xFF));
-        reloc_entries.push_back({rpos, 1, step, 0});
-        rpos += step * 8;
+        uint16_t step = static_cast<uint16_t>(std::min<uint32_t>(rcount, 0xFFFFu));
+        reloc_entries.push_back({rpos, step, 1, 1});
+        rpos += static_cast<uint32_t>(step) * 16u;
         rcount -= step;
     }
 
