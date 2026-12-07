@@ -1200,6 +1200,10 @@ def build_mods(jobs: int = None):
                     for _mv in _members.values():
                         if isinstance(_mv, str) and _mv:
                             sarc_res.add(_mv)
+                        elif isinstance(_mv, dict):
+                            _mf = _mv.get("file")
+                            if isinstance(_mf, str) and _mf:
+                                sarc_res.add(_mf)
             for fn in os.listdir(res_src):
                 if fn.endswith((".swizzled", ".bflyt", ".bflan")) or fn in sarc_res:
                     os.makedirs(res_dst, exist_ok=True)

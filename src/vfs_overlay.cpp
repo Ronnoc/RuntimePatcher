@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <cctype>
+#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #ifndef FEFW_FOUNDATION_NO_STD_FILESYSTEM
@@ -1425,8 +1426,8 @@ struct VfsOverlayPlan::Impl {
     std::map<std::string, std::map<std::string, MsbtAtrSpec>> msbt_atr;
     // Generic texture additions/replacements in SARC/BNTX archives: vpath -> patches
     std::map<std::string, std::vector<BntxTexturePatch>> bntx_patches;
-    // Generic SARC archive member replacements/insertions: vpath -> { member_path -> bytes }
-    std::map<std::string, std::map<std::string, std::vector<uint8_t>>> sarc_patches;
+    // Generic SARC archive member replacements/insertions: vpath -> { member_path -> spec }
+    std::map<std::string, std::map<std::string, SarcFilePatch>> sarc_patches;
     // Standalone BNTX (.bntx / .bntx.zst) pixel replacements: vpath -> patches
     std::map<std::string, std::vector<BntxTexturePatch>> bntx_replace;
     // Generic pass-through file aliases: target_vpath -> source_vpath
@@ -1437,9 +1438,15 @@ struct VfsOverlayPlan::Impl {
     std::map<std::string, std::vector<VoiceIndexPatchBlock>> voice_index_patches;
     // Zstd prefix-compressed deltas against a shared base file: target_vpath -> spec
     std::map<std::string, ZstdDeltaSpec> zstd_deltas;
+    // Paths targeted by structural patchers (everything outside Stage-0 aliases/deltas).
+    std::set<std::string> structural_paths;
 };
 
 bool VfsOverlayPlan::targets(const std::string& vpath) const { return target_paths.count(vpath) != 0; }
+bool VfsOverlayPlan::is_bulk_target(const std::string& vpath) const {
+    if (!impl) return false;
+    return target_paths.count(vpath) != 0 && impl->structural_paths.count(vpath) == 0;
+}
 
 void publish_runtime_notice(const VfsOverlayPlan& plan) {
     if (plan.runtime_too_old_count <= 0) {
@@ -1639,16 +1646,70 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
         }
 
         // Generic SARC archive member replacements/insertions:
-        // "sarc_patches": { "/Layout/Common.arc.zst": { "blyt/Foo.bflyt": "<file in resources/>", ... } }
+        // "sarc_patches": { "/Layout/Common.arc.zst": {
+        //      "blyt/Foo.bflyt": "<file in resources/>" | { "file": "<file>", "base_size"?: N, "base_crc32"?: "0x..."|N } } }
         if (const auto* sp = m.manifest.get("sarc_patches"); sp && sp->is_obj()) {
             for (const auto& [vpath_raw, members] : sp->obj_val) {
                 if (!members.is_obj() || vpath_raw.empty()) continue;
                 std::string vpath = normalize_vpath(vpath_raw);
                 for (const auto& [member_name, res_val] : members.obj_val) {
-                    if (member_name.empty() || !res_val.is_str() || res_val.str_val.empty()) continue;
+                    if (member_name.empty()) continue;
+                    std::string res_file;
+                    SarcFilePatch patch;
+                    patch.mod_id = m.id;
+                    if (res_val.is_str()) {
+                        res_file = res_val.str_val;
+                    } else if (res_val.is_obj()) {
+                        res_file = res_val.str_or("file");
+                        if (const auto* bs = res_val.get("base_size"); bs && bs->is_num() && bs->int_val >= 0) {
+                            patch.has_base_size = true;
+                            patch.base_size = static_cast<size_t>(bs->int_val);
+                        }
+                        if (const auto* bc = res_val.get("base_crc32")) {
+                            if (bc->is_num() && bc->int_val >= 0 && bc->int_val <= 0xFFFFFFFFll) {
+                                patch.has_base_crc32 = true;
+                                patch.base_crc32 = static_cast<uint32_t>(bc->int_val);
+                            } else if (bc->is_str()) {
+                                const std::string& s = bc->str_val;
+                                const char* p = s.c_str();
+                                bool ok_hex = false;
+                                if (s.size() >= 3 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X') &&
+                                    std::isxdigit(static_cast<unsigned char>(p[2]))) {
+                                    errno = 0;
+                                    char* endp = nullptr;
+                                    unsigned long long v = std::strtoull(p + 2, &endp, 16);
+                                    if (errno == 0 && endp != (p + 2) && *endp == '\0' && v <= 0xFFFFFFFFull) {
+                                        patch.has_base_crc32 = true;
+                                        patch.base_crc32 = static_cast<uint32_t>(v);
+                                        ok_hex = true;
+                                    }
+                                }
+                                if (!ok_hex) {
+                                    plan.runtime_warnings.push_back(
+                                        "[WARN] sarc_patches: mod '" + m.id + "' has malformed base_crc32 \"" + s +
+                                        "\" for " + vpath + "::" + member_name + " (expected \"0x...\" uint32)");
+                                }
+                            } else {
+                                plan.runtime_warnings.push_back(
+                                    "[WARN] sarc_patches: mod '" + m.id + "' has invalid base_crc32 for " + vpath +
+                                    "::" + member_name);
+                            }
+                        }
+                    } else {
+                        continue;
+                    }
+                    if (res_file.empty()) continue;
                     std::vector<uint8_t> bytes;
-                    if (read_mod_res(m, res_val.str_val, bytes) && !bytes.empty()) {
-                        I.sarc_patches[vpath][member_name] = std::move(bytes);
+                    if (read_mod_res(m, res_file, bytes) && !bytes.empty()) {
+                        patch.bytes = std::move(bytes);
+                        auto& slot_map = I.sarc_patches[vpath];
+                        auto prev_it = slot_map.find(member_name);
+                        if (prev_it != slot_map.end() && prev_it->second.mod_id != m.id) {
+                            plan.runtime_warnings.push_back(
+                                "[WARN] sarc_patches: " + vpath + "::" + member_name + " overwritten by '" + m.id +
+                                "' (previous: '" + prev_it->second.mod_id + "')");
+                        }
+                        slot_map[member_name] = std::move(patch);
                     }
                 }
             }
@@ -1796,23 +1857,28 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
 
     // Every file some mod patches (built on demand by synthesize_vfs_file).
     auto& T = plan.target_paths;
-    if (touches_job) T.insert("/GameData/Job.bin");
-    if (touches_skill) T.insert("/GameData/Skill.bin");
-    if (touches_asset) T.insert("/GameData/AssetTable.bin");
-    for (const auto& kv : custom_table_patches) T.insert(kv.first);
-    for (const auto& kv : lang_to_job_msgs) T.insert("/Msg/" + kv.first + "/Job.msbt.zst");
-    for (const auto& kv : lang_to_skill_msgs) T.insert("/Msg/" + kv.first + "/Skill.msbt.zst");
+    auto& S = I.structural_paths;
+    auto add_structural = [&](const std::string& p) {
+        T.insert(p);
+        S.insert(p);
+    };
+    if (touches_job) add_structural("/GameData/Job.bin");
+    if (touches_skill) add_structural("/GameData/Skill.bin");
+    if (touches_asset) add_structural("/GameData/AssetTable.bin");
+    for (const auto& kv : custom_table_patches) add_structural(kv.first);
+    for (const auto& kv : lang_to_job_msgs) add_structural("/Msg/" + kv.first + "/Job.msbt.zst");
+    for (const auto& kv : lang_to_skill_msgs) add_structural("/Msg/" + kv.first + "/Skill.msbt.zst");
     for (const auto& [stem, per_lang] : msbt_text) {
-        for (const auto& kv : per_lang) T.insert("/Msg/" + kv.first + "/" + stem + ".msbt.zst");
+        for (const auto& kv : per_lang) add_structural("/Msg/" + kv.first + "/" + stem + ".msbt.zst");
     }
-    if (!job_icon_patches.empty()) T.insert("/Layout/Textures/Icon_Job.arc.zst");
-    if (!skill_icon_patches.empty()) T.insert("/Layout/Textures/Icon_Skill.arc.zst");
-    for (const auto& kv : I.bntx_patches) T.insert(kv.first);
-    for (const auto& kv : I.sarc_patches) T.insert(kv.first);
-    for (const auto& kv : I.bntx_replace) T.insert(kv.first);
+    if (!job_icon_patches.empty()) add_structural("/Layout/Textures/Icon_Job.arc.zst");
+    if (!skill_icon_patches.empty()) add_structural("/Layout/Textures/Icon_Skill.arc.zst");
+    for (const auto& kv : I.bntx_patches) add_structural(kv.first);
+    for (const auto& kv : I.sarc_patches) add_structural(kv.first);
+    for (const auto& kv : I.bntx_replace) add_structural(kv.first);
+    for (const auto& kv : I.voice_index_patches) add_structural(kv.first);
     for (const auto& kv : I.file_aliases) T.insert(kv.first);
     for (const auto& kv : I.bntx_aliases) T.insert(kv.first);
-    for (const auto& kv : I.voice_index_patches) T.insert(kv.first);
     for (const auto& kv : I.zstd_deltas) T.insert(kv.first);
     return true;
 }
@@ -2044,7 +2110,7 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
     // 5b. generic SARC archive member patches (sarc_patches)
     if (auto sp = I.sarc_patches.find(vpath); sp != I.sarc_patches.end()) {
         std::vector<uint8_t> base, patched;
-        if (resolve_input_bytes(base) && patch_sarc_files(base, sp->second, patched, err)) {
+        if (resolve_input_bytes(base) && patch_sarc_files(base, sp->second, patched, err, notes, vpath)) {
             out = std::move(patched);
             have = true;
         }

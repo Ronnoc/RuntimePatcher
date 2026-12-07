@@ -57,6 +57,10 @@ To hear about new releases: on GitHub, **Watch > Custom > Releases**.
 - **In-place texture replacement (`bntx_patches` & `bntx_replace`).** `bntx_patches` supports in-place texture
   replacement (`replace`, `linear` `"rgba8"`/`"bc7"` with automatic Switch 2 block-linear swizzling and multi-file
   SARC sibling preservation); `bntx_replace` replaces standalone `.bntx`/`.bntx.zst` textures directly.
+- **Generic SARC member patching (`sarc_patches`).** Manifests can replace or insert arbitrary members inside
+  SARC / `.arc.zst` archives (`"member": "file"` or `{"file": "...", "base_size"?: N, "base_crc32"?: "0x..."}`),
+  emitting `[WARN]` diagnostics when two mods overwrite the same member or when an incoming base member has already
+  been modified by an earlier mod.
 - **Incremental voice stream index (`voice_index_patches`).** Manifests can register new audio clips into
   `Sound/V_*.bin` stream indices at runtime instead of shipping full copies of the index files.
 - **Vanilla data stays intact.** New table rows are appended; existing rows and indices are never moved.

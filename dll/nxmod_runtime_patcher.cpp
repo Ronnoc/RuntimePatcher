@@ -6,6 +6,7 @@
 //   * fefw_nxmod_host_attach: provides the single process-wide FefwApi host (shared MenuHost + SettingsStore, mid-hook
 //     dispatcher, frame tick, and guest-call context) so code-plugin DLLs do not duplicate the host or use IPC.
 #include <algorithm>
+#include <atomic>
 #include <chrono>
 #include <cstdarg>
 #include <cstddef>
@@ -44,6 +45,25 @@ const NxModApi* g_api = nullptr;
 fefw_foundation::VfsOverlayPlan* g_plan = nullptr;
 std::vector<std::string> g_overlays;  // <mod_folder>/romfs in load order (last = highest priority)
 std::deque<std::string> g_targets;    // stable storage: the user pointer of an edit is its virtual path
+std::atomic<size_t> g_structural_patched_count{0};
+std::atomic<size_t> g_bulk_patched_count{0};
+
+int classify_log_level(const char* text) {
+    if (!text) return 2;
+    const char* p = text;
+    while (*p == ' ' || *p == '\t') ++p;
+    // Allow optional leading "[TAG]" before "[ERR]"/"[ERROR]"/"[WARN]" (e.g. "[MOD][WARN] ...").
+    for (int i = 0; i < 2; ++i) {
+        if (std::strncmp(p, "[ERROR]", 7) == 0 || std::strncmp(p, "[ERR]", 5) == 0) return 0;
+        if (std::strncmp(p, "[WARN]", 6) == 0) return 1;
+        if (*p != '[') break;
+        const char* close = std::strchr(p, ']');
+        if (!close) break;
+        p = close + 1;
+        while (*p == ' ' || *p == '\t') ++p;
+    }
+    return 2;
+}
 
 void logv(int level, const char* fmt, va_list ap) {
     if (!g_api || !g_api->log) return;
@@ -127,9 +147,18 @@ void on_edit(const NxModFile* file, void* user) {
     std::vector<std::string> notes;
     if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, out, &err, &notes)) {
         file->replace(file, out.data(), out.size());
-        logf(2, "patched %s (%llu -> %zu bytes)", vpath.c_str(), static_cast<unsigned long long>(file->size),
-             out.size());
-        for (const auto& line : notes) logf(2, "%s", line.c_str());
+        if (g_plan->is_bulk_target(vpath)) {
+            g_bulk_patched_count.fetch_add(1, std::memory_order_relaxed);
+        } else {
+            g_structural_patched_count.fetch_add(1, std::memory_order_relaxed);
+            // Log per-file structural edits at DEBUG so large mod stacks do not exhaust the runtime's
+            // per-10s INFO repeat_limit bucket before plugin init and warning summaries are printed.
+            logf(3, "patched %s (%llu -> %zu bytes)", vpath.c_str(), static_cast<unsigned long long>(file->size),
+                 out.size());
+        }
+        for (const auto& line : notes) {
+            logf(classify_log_level(line.c_str()), "%s", line.c_str());
+        }
     } else {
         logf(1, "%s left as it is (%s)", vpath.c_str(), err.empty() ? "nothing to apply" : err.c_str());
     }
@@ -250,10 +279,13 @@ bool pc_try_read_disk_file(const std::string& path, void* buf, size_t cap, size_
 }
 
 void api_log(const char* fmt, ...) {
+    if (!g_api || !g_api->log || !fmt) return;
+    char buf[1024];
     va_list ap;
     va_start(ap, fmt);
-    logv(2, fmt, ap);
+    std::vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
+    g_api->log(g_api, classify_log_level(buf), buf);
 }
 
 // Isolate guest calls from the active hook's link register (x30): call_guest preserves x30,
@@ -956,13 +988,22 @@ NXMOD_EXPORT int nxmod_early(const NxModApi* api, const char* mod_dir) {
         logf(0, "planning failed: %s", err.empty() ? "unknown error" : err.c_str());
         return 1;
     }
-    for (const auto& id : g_plan->applied_mods) logf(2, "  mod: %s", id.c_str());
+    if (!g_plan->applied_mods.empty()) {
+        std::string joined;
+        for (size_t i = 0; i < g_plan->applied_mods.size(); ++i) {
+            if (i > 0) joined += ", ";
+            joined += g_plan->applied_mods[i];
+        }
+        logf(2, "mods (%zu): %s", g_plan->applied_mods.size(), joined.c_str());
+    }
     for (const auto& w : g_plan->runtime_warnings) logf(1, "%s", w.c_str());
     fefw_foundation::publish_runtime_notice(*g_plan);
     if (g_plan->applied_mods.empty()) {
         logf(2, "no RuntimePatcher mods installed");
         return 0;
     }
+    g_structural_patched_count.store(0, std::memory_order_relaxed);
+    g_bulk_patched_count.store(0, std::memory_order_relaxed);
     for (const auto& vpath : g_plan->target_paths) {
         g_targets.push_back(vpath);
         if (!api->edit_file(vpath.c_str() + (vpath[0] == '/' ? 1 : 0), &on_edit, &g_targets.back())) {
@@ -979,6 +1020,11 @@ NXMOD_EXPORT int nxmod_init(const NxModApi* api, const char* mod_dir) {
     if (api) {
         if (!g_api) g_api = api;
         if (!g_host_nx) g_host_nx = api;
+    }
+    const size_t s = g_structural_patched_count.load(std::memory_order_relaxed);
+    const size_t b = g_bulk_patched_count.load(std::memory_order_relaxed);
+    if (s > 0 || b > 0) {
+        logf(2, "VFS overlay applied: %zu structural file(s), %zu alias/delta file(s)", s, b);
     }
     return 0;
 }

@@ -2549,6 +2549,161 @@ static void test_sarc_file_patches() {
     CHECK(got["anim/New.bflan"] == added_anim);
 }
 
+static void test_bulk_target_and_sarc_conflict_warnings() {
+    // 1. Standard IEEE 802.3 CRC32 check vector
+    const uint8_t check_vec[] = {'1','2','3','4','5','6','7','8','9'};
+    CHECK(crc32_ieee(check_vec, sizeof(check_vec)) == 0xCBF43926u);
+
+    // 2. is_bulk_target() guard on empty plan + alias-only vs structural vs mixed
+    VfsOverlayPlan empty_plan;
+    CHECK(!empty_plan.is_bulk_target("/Any/File.bin"));
+
+    auto make_simple_sarc = [&](const std::vector<std::pair<std::string, std::vector<uint8_t>>>& files) {
+        struct Rec { std::string name; std::vector<uint8_t> data; uint32_t h, attr, b, e; };
+        const uint32_t key = 0x65;
+        std::vector<Rec> recs;
+        for (const auto& [nm, dt] : files) {
+            uint32_t h = 0;
+            for (unsigned char c : nm) h = h * key + c;
+            recs.push_back({nm, dt, h, 0, 0, 0});
+        }
+        std::stable_sort(recs.begin(), recs.end(), [](const Rec& a, const Rec& b) { return a.h < b.h; });
+        std::vector<uint8_t> sfnt;
+        for (auto& r : recs) {
+            r.attr = (1u << 24) | static_cast<uint32_t>(sfnt.size() / 4u);
+            sfnt.insert(sfnt.end(), r.name.begin(), r.name.end());
+            sfnt.push_back(0);
+            while (sfnt.size() & 3u) sfnt.push_back(0);
+        }
+        uint32_t data_off = 0x1000;
+        std::vector<uint8_t> blob;
+        for (auto& r : recs) {
+            size_t pos = (blob.size() + 0xFFu) & ~size_t(0xFFu);
+            blob.resize(pos, 0);
+            r.b = static_cast<uint32_t>(blob.size());
+            blob.insert(blob.end(), r.data.begin(), r.data.end());
+            r.e = static_cast<uint32_t>(blob.size());
+        }
+        std::vector<uint8_t> out;
+        auto p16 = [&](uint16_t v) { out.push_back(v & 0xFF); out.push_back(v >> 8); };
+        auto p32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) out.push_back((v >> (i * 8)) & 0xFF); };
+        out.insert(out.end(), {'S','A','R','C'}); p16(0x14); p16(0xFEFF);
+        p32(data_off + static_cast<uint32_t>(blob.size())); p32(data_off); p16(0x0100); p16(0);
+        out.insert(out.end(), {'S','F','A','T'}); p16(0x0C); p16(static_cast<uint16_t>(recs.size())); p32(key);
+        for (const auto& r : recs) { p32(r.h); p32(r.attr); p32(r.b); p32(r.e); }
+        out.insert(out.end(), {'S','F','N','T'}); p16(0x08); p16(0);
+        out.insert(out.end(), sfnt.begin(), sfnt.end());
+        out.resize(data_off, 0);
+        out.insert(out.end(), blob.begin(), blob.end());
+        return out;
+    };
+
+    const std::vector<uint8_t> orig_lyt = {'F','L','Y','T',0x01,0x02,0x03,0x04};
+    const std::vector<uint8_t> third_party_lyt = {'F','L','Y','T',0x99,0x88,0x77,0x66};
+    const std::vector<uint8_t> repl_a = {'F','L','Y','T',0xAA,0xBB,0xCC,0xDD};
+    const std::vector<uint8_t> repl_b = {'F','L','Y','T',0xDE,0xAD,0xBE,0xEF};
+    const uint32_t orig_crc = crc32_ieee(orig_lyt.data(), orig_lyt.size());
+    char crc_hex[16];
+    std::snprintf(crc_hex, sizeof(crc_hex), "0x%08x", orig_crc);
+
+    const std::vector<uint8_t> base_arc = make_simple_sarc({{"blyt/Orig.bflyt", orig_lyt}});
+    const std::vector<uint8_t> modified_arc = make_simple_sarc({{"blyt/Orig.bflyt", third_party_lyt}});
+
+    // Manifest with bulk alias, structural sarc_patches (object form), missing-member guard, and malformed hex
+    const std::string man_a = std::string(R"({
+      "id": "mod_a",
+      "file_aliases": {
+        "/Effect/BulkOnly.elf.zst": "/Effect/Base.elf.zst",
+        "/Layout/Mixed.arc.zst": "/Layout/Base.arc.zst"
+      },
+      "sarc_patches": {
+        "/Layout/Mixed.arc.zst": {
+          "blyt/Orig.bflyt": { "file": "OrigA.bflyt", "base_size": 8, "base_crc32": ")") + crc_hex + R"(" },
+          "blyt/Missing.bflyt": { "file": "OrigA.bflyt", "base_size": 8 },
+          "blyt/BadHex.bflyt": { "file": "OrigA.bflyt", "base_crc32": "not_hex" }
+        }
+      }
+    })";
+    const std::string man_b = R"({
+      "id": "mod_b",
+      "sarc_patches": {
+        "/Layout/Mixed.arc.zst": {
+          "blyt/Orig.bflyt": "OrigB.bflyt",
+          "blyt/MissingRes.bflyt": "DoesNotExist.bflyt"
+        }
+      }
+    })";
+
+    HostFs fs;
+    fs.list_dir = [&](const std::string& dir, std::vector<HostDirEntry>& out) {
+        if (dir == "/m1/GameData/Classes") { out = {{"mod_a.json", false}}; return true; }
+        if (dir == "/m2/GameData/Classes") { out = {{"mod_b.json", false}}; return true; }
+        return false;
+    };
+    fs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+        if (p == "/m1/GameData/Classes/mod_a.json") { out.assign(man_a.begin(), man_a.end()); return true; }
+        if (p == "/m1/GameData/Classes/resources/OrigA.bflyt") { out = repl_a; return true; }
+        if (p == "/m2/GameData/Classes/mod_b.json") { out.assign(man_b.begin(), man_b.end()); return true; }
+        if (p == "/m2/GameData/Classes/resources/OrigB.bflyt") { out = repl_b; return true; }
+        return false;
+    };
+
+    // Single-mod plan: check is_bulk_target, malformed hex warning, matching vs mismatched base CRC32, missing member
+    VfsOverlayPlan plan_a;
+    std::string err;
+    CHECK(plan_vfs_overlays({"/m1"}, fs, plan_a, &err));
+    CHECK(plan_a.is_bulk_target("/Effect/BulkOnly.elf.zst"));
+    CHECK(!plan_a.is_bulk_target("/Layout/Mixed.arc.zst"));  // both alias + sarc_patches => structural
+    CHECK(!plan_a.is_bulk_target("/Not/Targeted.bin"));
+    bool saw_bad_hex = false;
+    for (const auto& w : plan_a.runtime_warnings) {
+        if (w.find("malformed base_crc32") != std::string::npos) saw_bad_hex = true;
+    }
+    CHECK(saw_bad_hex);
+
+    // Matching base member: Orig.bflyt warns 0 times, Missing.bflyt warns once (expected existing member)
+    std::vector<uint8_t> out_match;
+    std::vector<std::string> notes_match;
+    auto read_orig = [&](const std::string& vp, std::vector<uint8_t>& out) {
+        if (vp == "/Layout/Base.arc.zst") { out = base_arc; return true; }
+        return false;
+    };
+    CHECK(synthesize_vfs_file(plan_a, "/Layout/Mixed.arc.zst", read_orig, out_match, &err, &notes_match));
+    bool orig_warn_on_match = false, missing_warn = false;
+    for (const auto& n : notes_match) {
+        if (n.find("Orig.bflyt") != std::string::npos && n.find("[WARN]") != std::string::npos) orig_warn_on_match = true;
+        if (n.find("Missing.bflyt") != std::string::npos && n.find("missing in base archive") != std::string::npos) missing_warn = true;
+    }
+    CHECK(!orig_warn_on_match);
+    CHECK(missing_warn);
+
+    // Mismatched incoming member (modified by earlier mod): warns and still applies replacement
+    std::vector<uint8_t> out_mismatch;
+    std::vector<std::string> notes_mismatch;
+    auto read_mod = [&](const std::string& vp, std::vector<uint8_t>& out) {
+        if (vp == "/Layout/Base.arc.zst") { out = modified_arc; return true; }
+        return false;
+    };
+    CHECK(synthesize_vfs_file(plan_a, "/Layout/Mixed.arc.zst", read_mod, out_mismatch, &err, &notes_mismatch));
+    bool orig_warn_on_mismatch = false;
+    for (const auto& n : notes_mismatch) {
+        if (n.find("Orig.bflyt") != std::string::npos && n.find("already modified") != std::string::npos) orig_warn_on_mismatch = true;
+    }
+    CHECK(orig_warn_on_mismatch);
+
+    // Multi-mod duplicate sarc_patches member emits plan-time overwrite warning
+    VfsOverlayPlan plan_ab;
+    CHECK(plan_vfs_overlays({"/m1", "/m2"}, fs, plan_ab, &err));
+    bool saw_dup_warn = false;
+    for (const auto& w : plan_ab.runtime_warnings) {
+        if (w.find("Orig.bflyt") != std::string::npos && w.find("overwritten by 'mod_b'") != std::string::npos &&
+            w.find("previous: 'mod_a'") != std::string::npos) {
+            saw_dup_warn = true;
+        }
+    }
+    CHECK(saw_dup_warn);
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -2580,6 +2735,7 @@ int main() {
     test_runtime_version_and_requirements();
     test_npdm_patcher_cpp();
     test_sarc_file_patches();
+    test_bulk_target_and_sarc_conflict_warnings();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

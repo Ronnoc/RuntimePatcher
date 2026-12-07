@@ -42,6 +42,9 @@ struct VfsOverlayPlan {
     struct Impl;
     Impl* impl = nullptr;  // owned (no shared_ptr: the Switch runtime has no libc++ shared-count support)
     bool targets(const std::string& vpath) const;
+    // True iff `vpath` is targeted exclusively by Stage-0 bulk alias/delta maps (file_aliases, bntx_aliases,
+    // zstd_deltas) and not by any structural table/MSBT/SARC/BNTX/voice patcher.
+    bool is_bulk_target(const std::string& vpath) const;
 
     VfsOverlayPlan() = default;
     ~VfsOverlayPlan();

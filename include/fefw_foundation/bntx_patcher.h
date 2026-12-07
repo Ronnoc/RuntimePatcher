@@ -70,6 +70,19 @@ bool list_bntx_textures(const std::vector<uint8_t>& input_bntx_or_zst,
                         std::vector<std::string>& out_texture_names,
                         std::string* err = nullptr);
 
+// Computes standard IEEE 802.3 CRC32 (polynomial 0xEDB88320, reflected) over raw bytes.
+uint32_t crc32_ieee(const uint8_t* data, size_t size);
+
+// Member replacement/insertion spec for patch_sarc_files(), with optional base-member conflict guard.
+struct SarcFilePatch {
+    std::vector<uint8_t> bytes;
+    bool has_base_size = false;
+    size_t base_size = 0;
+    bool has_base_crc32 = false;
+    uint32_t base_crc32 = 0;
+    std::string mod_id;
+};
+
 // Replaces or inserts arbitrary member files inside a SARC archive (raw SARC or zstd-compressed .arc.zst).
 // `file_patches` maps internal SARC member paths (e.g. "blyt/Foo.bflyt") to replacement/new file bytes.
 // Rebuilds SFAT (sorted by SARC hash with collision counts) and SFNT, preserving 0x1000 alignment for BNTX
@@ -78,5 +91,14 @@ bool patch_sarc_files(const std::vector<uint8_t>& input_sarc_or_zst,
                       const std::map<std::string, std::vector<uint8_t>>& file_patches,
                       std::vector<uint8_t>& output_sarc_or_zst,
                       std::string* err = nullptr);
+
+// Overload accepting SarcFilePatch specs; emits "[WARN] ..." diagnostic lines to `notes` (if non-null)
+// when an expected base member's size/CRC32 mismatches or when an expected base member is missing.
+bool patch_sarc_files(const std::vector<uint8_t>& input_sarc_or_zst,
+                      const std::map<std::string, SarcFilePatch>& file_patches,
+                      std::vector<uint8_t>& output_sarc_or_zst,
+                      std::string* err = nullptr,
+                      std::vector<std::string>* notes = nullptr,
+                      const std::string& vpath_label = {});
 
 }  // namespace fefw_foundation

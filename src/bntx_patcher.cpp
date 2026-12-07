@@ -4,6 +4,7 @@
 #include "fefw_foundation/msbt_patcher.h"
 
 #include <algorithm>
+#include <cstdio>
 #include <cstring>
 #include <map>
 
@@ -1256,10 +1257,37 @@ bool list_bntx_textures(const std::vector<uint8_t>& input_bntx_or_zst,
     return true;
 }
 
+uint32_t crc32_ieee(const uint8_t* data, size_t size) {
+    uint32_t crc = 0xFFFFFFFFu;
+    for (size_t i = 0; i < size; ++i) {
+        crc ^= static_cast<uint32_t>(data[i]);
+        for (int b = 0; b < 8; ++b) {
+            uint32_t mask = -(crc & 1u);
+            crc = (crc >> 1) ^ (0xEDB88320u & mask);
+        }
+    }
+    return ~crc;
+}
+
 bool patch_sarc_files(const std::vector<uint8_t>& input_sarc_or_zst,
                       const std::map<std::string, std::vector<uint8_t>>& file_patches,
                       std::vector<uint8_t>& output_sarc_or_zst,
                       std::string* err) {
+    std::map<std::string, SarcFilePatch> wrapped;
+    for (const auto& [name, bytes] : file_patches) {
+        SarcFilePatch sp;
+        sp.bytes = bytes;
+        wrapped.emplace(name, std::move(sp));
+    }
+    return patch_sarc_files(input_sarc_or_zst, wrapped, output_sarc_or_zst, err, nullptr, {});
+}
+
+bool patch_sarc_files(const std::vector<uint8_t>& input_sarc_or_zst,
+                      const std::map<std::string, SarcFilePatch>& file_patches,
+                      std::vector<uint8_t>& output_sarc_or_zst,
+                      std::string* err,
+                      std::vector<std::string>* notes,
+                      const std::string& vpath_label) {
     if (file_patches.empty()) {
         output_sarc_or_zst = input_sarc_or_zst;
         return true;
@@ -1281,18 +1309,51 @@ bool patch_sarc_files(const std::vector<uint8_t>& input_sarc_or_zst,
         return false;
     }
 
+    auto hex32 = [](uint32_t v) {
+        char buf[16];
+        std::snprintf(buf, sizeof(buf), "0x%08x", v);
+        return std::string(buf);
+    };
+
     bool added_new = false;
-    for (const auto& [member_name, new_bytes] : file_patches) {
+    for (const auto& [member_name, sp] : file_patches) {
         auto it = std::find_if(entries.begin(), entries.end(),
                                [&](const SarcEntryView& ev) { return ev.name == member_name; });
+        const std::string target_label = vpath_label.empty() ? member_name : (vpath_label + "::" + member_name);
+        const std::string mod_suffix = sp.mod_id.empty() ? std::string() : (" from '" + sp.mod_id + "'");
         if (it != entries.end()) {
-            it->bytes = new_bytes;
+            if (notes && (sp.has_base_size || sp.has_base_crc32)) {
+                const size_t inc_size = it->bytes.size();
+                const bool size_mismatch = sp.has_base_size && (inc_size != sp.base_size);
+                uint32_t inc_crc = 0;
+                bool crc_mismatch = false;
+                if (sp.has_base_crc32) {
+                    inc_crc = crc32_ieee(it->bytes.data(), it->bytes.size());
+                    crc_mismatch = (inc_crc != sp.base_crc32);
+                }
+                if (size_mismatch || crc_mismatch) {
+                    std::string msg = "[WARN] sarc_patches: " + target_label +
+                                      " was already modified by an earlier mod (incoming size=" +
+                                      std::to_string(inc_size);
+                    if (sp.has_base_crc32) msg += ", crc32=" + hex32(inc_crc);
+                    msg += "; expected";
+                    if (sp.has_base_size) msg += " size=" + std::to_string(sp.base_size);
+                    if (sp.has_base_crc32) msg += (sp.has_base_size ? ", crc32=" : " crc32=") + hex32(sp.base_crc32);
+                    msg += "); overwriting" + mod_suffix;
+                    notes->push_back(std::move(msg));
+                }
+            }
+            it->bytes = sp.bytes;
         } else {
+            if (notes && (sp.has_base_size || sp.has_base_crc32)) {
+                notes->push_back("[WARN] sarc_patches: " + target_label +
+                                 " missing in base archive (expected existing member); inserting" + mod_suffix);
+            }
             SarcEntryView ev;
             ev.name = member_name;
             ev.name_hash = sarc_name_hash(member_name, hash_key);
             ev.file_attrs = 0x01000000u;
-            ev.bytes = new_bytes;
+            ev.bytes = sp.bytes;
             entries.push_back(std::move(ev));
             added_new = true;
         }
