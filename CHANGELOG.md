@@ -4,6 +4,25 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+<!-- release: minor -->
+
+### Decoupled hybrid dynamic hooks & clean-room NPDM patcher
+- Added `--hook-mode hybrid` as the new default for the Switch/emulator NRO build: the `main` IPS keeps only the
+  core runtime menu hooks (e.g. `system_menu` + 5 Options-tab sites) static, while every plugin registers its own
+  hook sites directly via `api->register_mid_hook_at(va, expected_insn, order, fn, user)` against on-demand 64 KiB
+  dual-mapped dynamic trampoline pools (up to 262,144 sites, completely decoupled from `FEFW_GAME_PROFILE`).
+- Added `--no-npdm` and profile-only builds without a local `main.npdm` so public releases never redistribute
+  copyrighted game files. When a user runs code plugins without a patched `exefs/main.npdm`, Hybrid mode keeps data
+  mods and the Options > Mods menu working and displays a sticky diagnostic alert (`set_runtime_alert`) in the Mods
+  tab (`patch main.npdm for code mods`).
+- Added standalone clean-room C++ CLI `fefw_npdm_patcher` (`include/fefw_foundation/npdm_patcher.h`,
+  `tools/npdm_patcher.cpp`, shipped alongside `tools/npdm_patcher.py` in GitHub releases): drag a dumped vanilla
+  `main.npdm` (or `exefs/` folder) onto `fefw_npdm_patcher.exe` to generate `FEFW_RuntimePatcher/exefs/main.npdm`
+  without modifying the original dump.
+- PC recompilation DLL (`dll/nxmod_runtime_patcher.cpp`): `register_mid_hook_at` now attaches directly to any lifted
+  inline / mid / entry site without requiring prior `g_sites` registration, giving Switch and PC full API symmetry.
+- `version.json` on Switch now records `hook_mode` and `has_npdm` alongside `profile_sha256`.
+
 ## [0.5.1]
 
 ### Release workflow

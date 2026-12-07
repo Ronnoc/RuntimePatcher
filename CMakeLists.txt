@@ -83,10 +83,12 @@ else()
     target_link_libraries(fefw_class_foundation PUBLIC fefw_zstd)
 endif()
 
-option(FEFW_BUILD_TOOLS "Build fefw_table_dump" ON)
+option(FEFW_BUILD_TOOLS "Build fefw_table_dump and fefw_npdm_patcher" ON)
 if(FEFW_BUILD_TOOLS)
     add_executable(fefw_table_dump tools/table_dump.cpp)
     target_link_libraries(fefw_table_dump PRIVATE fefw_class_foundation)
+    add_executable(fefw_npdm_patcher tools/npdm_patcher.cpp)
+    target_include_directories(fefw_npdm_patcher PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/include")
 endif()
 
 # Code-mod DLL for PC recompilation runtimes (mods/<name>/exefs/*.dll, see dll/nxmod_abi.h)

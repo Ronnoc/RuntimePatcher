@@ -26,6 +26,12 @@ jobs:
         run: cmake --build build/host --config Release --parallel
       - name: Unit tests
         run: ctest --test-dir build/host -C Release --output-on-failure
+      - name: NPDM C++ CLI parity
+        env:
+          FEFW_REQUIRE_NPDM_CLI: "1"
+        run: |
+          py=$(python3 -c "import sys" 2>/dev/null && echo python3 || echo python)
+          "$py" tests/test_npdm_patcher.py
       - name: CMake and Python agree on the build version
         run: |
           py=$(python3 tools/fefw_version.py 2>/dev/null || python tools/fefw_version.py)

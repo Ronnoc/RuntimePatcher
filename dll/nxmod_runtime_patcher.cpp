@@ -509,25 +509,59 @@ int api_register_mid_hook_ordered(const char* name, int32_t order, FefwMidHookFn
 int api_register_mid_hook_at(uintptr_t main_rel_va, uint32_t expected_insn, int32_t order, FefwMidHookFn fn,
                              void* user) {
     if (!fn || !g_host_nx) return 0;
+    const uint64_t rel_va = static_cast<uint64_t>(main_rel_va);
+    const uint64_t addr = g_main + rel_va;
     if (expected_insn != 0) {
-        uint64_t addr = g_main + static_cast<uint64_t>(main_rel_va);
-        if (!g_host_nx->is_mapped(addr, 4) || *reinterpret_cast<const uint32_t*>(addr) != expected_insn) {
+        if (!g_host_nx->is_mapped(addr, 4)) {
+            logf(1, "hook site 0x%llx is not mapped", static_cast<unsigned long long>(rel_va));
+            return 0;
+        }
+        uint32_t actual = *reinterpret_cast<const uint32_t*>(addr);
+        if (actual != expected_insn) {
+            logf(1, "hook site 0x%llx insn mismatch (have 0x%08x, expected 0x%08x)",
+                 static_cast<unsigned long long>(rel_va), actual, expected_insn);
             return 0;
         }
     }
-    int placed = 0;
-    for (const auto& s : g_sites) {
-        if (s.va != static_cast<uint64_t>(main_rel_va)) continue;
-        MidSiteSlot* slot = find_or_create_mid_site(s, s.name.c_str());
-        if (!slot) continue;
-        if (slot->list.insert(order, fn, user)) {
-            ++placed;
-        } else {
+    // 1. Reuse an already-attached live slot at this VA so multiple plugins share one ordered list.
+    for (const auto& up : g_mid_sites) {
+        if (up->va == rel_va) {
+            if (up->list.insert(order, fn, user)) return 1;
             logf(1, "mid hook callback limit (%d) reached on 0x%llx",
-                 fefw_foundation::OrderedMidHookList::kMaxCallbacks, static_cast<unsigned long long>(main_rel_va));
+                 fefw_foundation::OrderedMidHookList::kMaxCallbacks, static_cast<unsigned long long>(rel_va));
+            return 0;
         }
     }
-    return placed > 0 ? 1 : 0;
+    // 2. Honor any explicit site metadata registered via hooks_gen.h / g_sites.
+    bool matched_g_sites = false;
+    for (const auto& s : g_sites) {
+        if (s.va != rel_va) continue;
+        matched_g_sites = true;
+        MidSiteSlot* slot = find_or_create_mid_site(s, s.name.c_str());
+        if (!slot) continue;
+        if (slot->list.insert(order, fn, user)) return 1;
+        logf(1, "mid hook callback limit (%d) reached on 0x%llx",
+             fefw_foundation::OrderedMidHookList::kMaxCallbacks, static_cast<unsigned long long>(rel_va));
+        return 0;
+    }
+
+    // 3. Decoupled direct attach: probe lifted inline / mid / entry tables without requiring g_sites pre-registration.
+    const int probe_order[3] = {FEFW_SITE_KIND_INLINE, FEFW_SITE_KIND_MID, FEFW_SITE_KIND_ENTRY};
+    for (int kind : probe_order) {
+        if (!is_site_lifted(addr, kind)) continue;
+        StoredSite direct{"", rel_va, kind};
+        MidSiteSlot* slot = find_or_create_mid_site(direct, "direct");
+        if (!slot) continue;  // e.g. when !g_lifted_sites_loaded, hook_mid may return 0 and hook_entry succeed
+        if (slot->list.insert(order, fn, user)) return 1;
+        logf(1, "mid hook callback limit (%d) reached on 0x%llx",
+             fefw_foundation::OrderedMidHookList::kMaxCallbacks, static_cast<unsigned long long>(rel_va));
+        return 0;
+    }
+    if (!matched_g_sites) {
+        logf(1, "hook site 0x%llx was not lifted: run Set up with this mod installed",
+             static_cast<unsigned long long>(addr));
+    }
+    return 0;
 }
 
 int api_register_mid_hook(const char* name, FefwMidHookFn fn, void* user) {

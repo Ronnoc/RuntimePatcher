@@ -149,7 +149,7 @@ def _rebuild_container(container: bytes, hdr_magic_off: int, required_svcs) -> b
     new_locs: dict[str, tuple[int, int]] = {}
     for name, orig_off, data in ordered:
         if not data:
-            new_locs[name] = (orig_off if orig_off >= hdr_end else len(out), 0)
+            new_locs[name] = (len(out), 0)
             continue
         pad = _align16(len(out)) - len(out)
         if pad:
@@ -187,9 +187,15 @@ def inspect_npdm_svcs(data: bytes) -> tuple[set[int], set[int]]:
         raise ValueError("invalid ACI0 magic")
     acid_magic_off, _sig_len = _locate_acid_magic(acid)
 
-    aci_kac_off, aci_kac_sz = struct.unpack_from("<II", aci, 0x30)
-    acid_kac_off, acid_kac_sz = struct.unpack_from("<II", acid, acid_magic_off + 0x30)
+    aci_fac_off, aci_fac_sz, aci_sac_off, aci_sac_sz, aci_kac_off, aci_kac_sz = struct.unpack_from("<IIIIII", aci, 0x20)
+    acid_fac_off, acid_fac_sz, acid_sac_off, acid_sac_sz, acid_kac_off, acid_kac_sz = struct.unpack_from(
+        "<IIIIII", acid, acid_magic_off + 0x20
+    )
+    _check_slice(len(aci), aci_fac_off, aci_fac_sz, "ACI0.FAC")
+    _check_slice(len(aci), aci_sac_off, aci_sac_sz, "ACI0.SAC")
     _check_slice(len(aci), aci_kac_off, aci_kac_sz, "ACI0.KAC")
+    _check_slice(len(acid), acid_fac_off, acid_fac_sz, "ACID.FAC")
+    _check_slice(len(acid), acid_sac_off, acid_sac_sz, "ACID.SAC")
     _check_slice(len(acid), acid_kac_off, acid_kac_sz, "ACID.KAC")
 
     return (

@@ -39,7 +39,12 @@ or `"0x..."` strings; keys starting with `_` and `note` fields are ignored.
 }
 ```
 
-- `mid_hooks` (at most 144 in static IPS mode, bounded by `.text` tail cave; unlimited in Switch dynamic mode and PC):
+- `mid_hooks` (at most 144 in static/hybrid IPS mode, bounded by `.text` tail cave; unlimited via `register_mid_hook_at`
+  in Switch hybrid/dynamic mode and PC):
+  In default `--hook-mode hybrid`, the game profile only needs the runtime's own core menu hooks (`system_menu` plus
+  the 5 optional `config_*` Options-tab sites). Plugins register their own hook sites directly with
+  `api->register_mid_hook_at(main_rel_va, expected_insn, order, fn, user)` without modifying the game profile or
+  rebuilding RuntimePatcher.
   `name` is any identifier; `va` is the `main`-relative offset of one instruction,
   `insn` its original encoding. The build checks `insn` against your `main` and rejects PC-relative instructions.
   At the site, the instruction is replaced by a jump into the runtime, which calls every callback registered for

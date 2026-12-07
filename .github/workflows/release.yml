@@ -103,12 +103,14 @@ jobs:
       - name: Build runtime
         env:
           FEFW_GAME_PROFILE: ${{ secrets.FEFW_GAME_PROFILE }}
-        run: python tools/build_emulator_mod.py foundation --out-dir out
+        run: python tools/build_emulator_mod.py foundation --hook-mode hybrid --no-npdm --out-dir out
 
       - name: Package
         run: |
           pkg="$(echo out/release/emulator_ready/*)"
           cp LICENSE LEGAL.md THIRD_PARTY_NOTICES.md "$pkg/FEFW_RuntimePatcher/"
+          cp build/host/Release/fefw_npdm_patcher.exe "$pkg/FEFW_RuntimePatcher/"
+          cp tools/npdm_patcher.py "$pkg/FEFW_RuntimePatcher/"
           (cd "$pkg" && 7z a -tzip "$GITHUB_WORKSPACE/FEFW_RuntimePatcher-$VERSION.zip" FEFW_RuntimePatcher > /dev/null)
           # PC recompilation runtimes: the DLL from the unit-test build (generic x86-64, see README).
           pc="pc/FEFW_RuntimePatcher"
@@ -141,7 +143,14 @@ jobs:
             echo "Unzip \`FEFW_RuntimePatcher-$VERSION.zip\` into \`<emulator>/load/<title id>/\` and enable"
             echo "\`FEFW_RuntimePatcher\` in the emulator's add-on list. Eden (game started from an exefs folder): also"
             echo "copy \`FEFW_RuntimePatcher/exefs/subsdk9\` into the game's exefs folder, next to \`main\`. Atmosphere: put"
-            echo "the add-on's \`exefs\` in \`atmosphere/contents/<title id>/exefs/\`. Built for one game version; see the README."
+            echo "the add-on's \`exefs\` in \`atmosphere/contents/<title id>/exefs/\`."
+            echo
+            echo "**Enabling code plugins (\`.nro\`) — one-time NPDM patch:** this open-source release ships no game files."
+            echo "Drag your own dumped vanilla \`main.npdm\` (or the game's \`exefs/\` folder) onto"
+            echo "\`FEFW_RuntimePatcher/fefw_npdm_patcher.exe\` (Linux/macOS: \`python npdm_patcher.py <vanilla main.npdm> exefs/main.npdm\`)."
+            echo "It leaves your original dump untouched and creates \`FEFW_RuntimePatcher/exefs/main.npdm\` for unlimited dynamic"
+            echo "plugin hooks. Data-only mods (no \`.nro\` plugins) and the Options > Mods menu work without this step;"
+            echo "Atmosphere users installing \`.nro\` code plugins must apply this NPDM patch before booting."
             echo
             echo "PC recompilation runtimes: unzip \`FEFW_RuntimePatcher-pc-$VERSION.zip\` into the runtime's mods folder"
             echo "(\`<mods>/FEFW_RuntimePatcher/exefs/fefw_runtime_patcher.dll\`)."

@@ -10,8 +10,13 @@ if (-not (Test-Path "$Build/Release/version.json")) { throw "missing version.jso
 $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
 $dumpbin = Get-ChildItem "$vs\VC\Tools\MSVC\*\bin\Hostx64\x64\dumpbin.exe" | Select-Object -Last 1
 $zmm = (& $dumpbin.FullName /nologo /disasm $dll | Select-String -SimpleMatch "zmm").Count
-Write-Host "zmm instructions: $zmm"
+Write-Host "zmm instructions (dll): $zmm"
 if ($zmm -gt 0) { throw "AVX-512 code in the DLL (see README: PC recompilation runtimes)" }
+$patcher = "$Build/Release/fefw_npdm_patcher.exe"
+if (-not (Test-Path $patcher)) { throw "missing $patcher" }
+$zmm_p = (& $dumpbin.FullName /nologo /disasm $patcher | Select-String -SimpleMatch "zmm").Count
+Write-Host "zmm instructions (fefw_npdm_patcher.exe): $zmm_p"
+if ($zmm_p -gt 0) { throw "AVX-512 code in fefw_npdm_patcher.exe" }
 $want = (Get-Content "$Build/version.json" | ConvertFrom-Json).version
 $have = (Get-Item $dll).VersionInfo.ProductVersion
 Write-Host "VERSIONINFO: $have"

@@ -7,6 +7,7 @@
 #include <vector>
 
 #include "fefw_foundation/dynpatch_arm64.h"
+#include "fefw_foundation/npdm_patcher.h"
 #include "fefw_foundation/game_table.h"
 #include "fefw_foundation/msbt_patcher.h"
 #include "fefw_foundation/plugin_host_core.h"
@@ -2287,16 +2288,144 @@ static void test_runtime_version_and_requirements() {
     }
     CHECK(saw_future && saw_typo);
 
-    // Options "Mods" tab row text
+    // Options "Mods" tab row text (notice + sticky host alert)
     publish_runtime_notice(plan);
     const std::string info = runtime_info_text();
     CHECK(info == std::string("RuntimePatcher ") + runtime_version() + " (1 mod needs a newer version)");
+    set_runtime_alert("patch main.npdm for code mods");
+    CHECK(std::string(runtime_info_text()) ==
+          std::string("RuntimePatcher ") + runtime_version() +
+              " (patch main.npdm for code mods; 1 mod needs a newer version)");
     set_runtime_notice(nullptr);
+    CHECK(std::string(runtime_info_text()) ==
+          std::string("RuntimePatcher ") + runtime_version() + " (patch main.npdm for code mods)");
+    set_runtime_alert(nullptr);
     CHECK(std::string(runtime_info_text()) == std::string("RuntimePatcher ") + runtime_version());
 
     // The row needs a ready config tab; without one registration fails cleanly.
     MenuHost host;
     CHECK(host.register_runtime_info_row() == 0);
+}
+
+void test_npdm_patcher_cpp() {
+    auto wr32 = [](std::vector<uint8_t>& buf, size_t off, uint32_t v) {
+        std::memcpy(buf.data() + off, &v, 4);
+    };
+    auto build_npdm = [&](size_t acid_magic_off) {
+        const size_t sig_len = (acid_magic_off == 0x200u) ? 0x100u : 0x180u;
+        const uint32_t g0 = fefw_foundation::npdm::detail::make_svc_desc(0, 0x2u);
+        const uint32_t g5 = fefw_foundation::npdm::detail::make_svc_desc(5, 0x2u);
+        auto make_container = [&](size_t magic_off, const char* magic) {
+            std::vector<uint8_t> c(magic_off + 0x40u, 0u);
+            std::memcpy(c.data() + magic_off, magic, 4);
+            size_t fac_off = c.size();
+            std::vector<uint8_t> fac(0x1Cu, 0xAAu);
+            c.insert(c.end(), fac.begin(), fac.end());
+            c.resize((c.size() + 0xFu) & ~size_t(0xFu), 0u);
+            size_t sac_off = c.size();
+            std::vector<uint8_t> sac(0x18u, 0xBBu);
+            c.insert(c.end(), sac.begin(), sac.end());
+            c.resize((c.size() + 0xFu) & ~size_t(0xFu), 0u);
+            size_t kac_off = c.size();
+            c.resize(kac_off + 8u, 0u);
+            wr32(c, kac_off, g0);
+            wr32(c, kac_off + 4u, g5);
+            wr32(c, magic_off + 0x20u, static_cast<uint32_t>(fac_off));
+            wr32(c, magic_off + 0x24u, static_cast<uint32_t>(fac.size()));
+            wr32(c, magic_off + 0x28u, static_cast<uint32_t>(sac_off));
+            wr32(c, magic_off + 0x2Cu, static_cast<uint32_t>(sac.size()));
+            wr32(c, magic_off + 0x30u, static_cast<uint32_t>(kac_off));
+            wr32(c, magic_off + 0x34u, 8u);
+            if (magic_off > 0) {
+                wr32(c, magic_off + 4u, static_cast<uint32_t>(c.size() - sig_len));
+            }
+            return c;
+        };
+        auto aci = make_container(0, "ACI0");
+        auto acid = make_container(acid_magic_off, "ACID");
+        std::vector<uint8_t> out(0x80u, 0u);
+        std::memcpy(out.data(), "META", 4);
+        size_t aci_off = out.size();
+        out.insert(out.end(), aci.begin(), aci.end());
+        out.resize((out.size() + 0xFu) & ~size_t(0xFu), 0u);
+        size_t acid_off = out.size();
+        out.insert(out.end(), acid.begin(), acid.end());
+        wr32(out, 0x70u, static_cast<uint32_t>(aci_off));
+        wr32(out, 0x74u, static_cast<uint32_t>(aci.size()));
+        wr32(out, 0x78u, static_cast<uint32_t>(acid_off));
+        wr32(out, 0x7Cu, static_cast<uint32_t>(acid.size()));
+        return out;
+    };
+
+    for (size_t magic_off : {size_t(0x200u), size_t(0x300u)}) {
+        auto raw = build_npdm(magic_off);
+        std::set<uint32_t> aci0, acid0;
+        std::string err;
+        CHECK(fefw_foundation::npdm::inspect_npdm_svcs(raw.data(), raw.size(), &aci0, &acid0, &err));
+        CHECK(!fefw_foundation::npdm::has_all_required_svcs(aci0, acid0));
+
+        std::vector<uint8_t> patched;
+        CHECK(fefw_foundation::npdm::patch_npdm_bytes(raw.data(), raw.size(), &patched, &err));
+        std::set<uint32_t> aci1, acid1;
+        CHECK(fefw_foundation::npdm::inspect_npdm_svcs(patched.data(), patched.size(), &aci1, &acid1, &err));
+        CHECK(fefw_foundation::npdm::has_all_required_svcs(aci1, acid1));
+
+        // Strict idempotency
+        std::vector<uint8_t> patched2;
+        CHECK(fefw_foundation::npdm::patch_npdm_bytes(patched.data(), patched.size(), &patched2, &err));
+        CHECK(patched2 == patched);
+    }
+
+    // Empty FAC with a high offset in a loosely-padded container must stay in-bounds after compaction
+    {
+        const uint32_t g0 = fefw_foundation::npdm::detail::make_svc_desc(0, 0x2u);
+        auto make_padded = [&](size_t magic_off, const char* magic) {
+            const size_t sig_len = (magic_off == 0x200u) ? 0x100u : 0x180u;
+            const size_t hdr_end = magic_off + 0x40u;
+            const size_t kac_off = hdr_end;
+            const size_t sac_off = (kac_off + 4u + 0xFu) & ~size_t(0xFu);
+            const size_t sac_sz = 0x10u;
+            const size_t pad_end = sac_off + sac_sz + 0x200u;
+            std::vector<uint8_t> c(pad_end, 0u);
+            std::memcpy(c.data() + magic_off, magic, 4);
+            wr32(c, kac_off, g0);
+            std::memset(c.data() + sac_off, 0xBB, sac_sz);
+            wr32(c, magic_off + 0x20u, static_cast<uint32_t>(pad_end));  // empty FAC at high offset
+            wr32(c, magic_off + 0x24u, 0u);
+            wr32(c, magic_off + 0x28u, static_cast<uint32_t>(sac_off));
+            wr32(c, magic_off + 0x2Cu, static_cast<uint32_t>(sac_sz));
+            wr32(c, magic_off + 0x30u, static_cast<uint32_t>(kac_off));
+            wr32(c, magic_off + 0x34u, 4u);
+            if (magic_off > 0) wr32(c, magic_off + 4u, static_cast<uint32_t>(c.size() - sig_len));
+            return c;
+        };
+        auto aci = make_padded(0, "ACI0");
+        auto acid = make_padded(0x300u, "ACID");
+        std::vector<uint8_t> raw(0x80u, 0u);
+        std::memcpy(raw.data(), "META", 4);
+        size_t aci_off = raw.size();
+        raw.insert(raw.end(), aci.begin(), aci.end());
+        raw.resize((raw.size() + 0xFu) & ~size_t(0xFu), 0u);
+        size_t acid_off = raw.size();
+        raw.insert(raw.end(), acid.begin(), acid.end());
+        wr32(raw, 0x70u, static_cast<uint32_t>(aci_off));
+        wr32(raw, 0x74u, static_cast<uint32_t>(aci.size()));
+        wr32(raw, 0x78u, static_cast<uint32_t>(acid_off));
+        wr32(raw, 0x7Cu, static_cast<uint32_t>(acid.size()));
+
+        std::vector<uint8_t> p1, p2;
+        std::string perr;
+        CHECK(fefw_foundation::npdm::patch_npdm_bytes(raw.data(), raw.size(), &p1, &perr));
+        CHECK(fefw_foundation::npdm::patch_npdm_bytes(p1.data(), p1.size(), &p2, &perr));
+        CHECK(p2 == p1);
+    }
+
+    // Reject garbage input and null buffer
+    std::vector<uint8_t> bad(0x100u, 0x42u);
+    std::vector<uint8_t> out;
+    std::string err;
+    CHECK(!fefw_foundation::npdm::patch_npdm_bytes(bad.data(), bad.size(), &out, &err));
+    CHECK(!fefw_foundation::npdm::patch_npdm_bytes(nullptr, 0x100u, &out, &err));
 }
 
 int main() {
@@ -2328,6 +2457,7 @@ int main() {
     test_v13_stage0_alias_and_script_data_discovery();
     test_v13_bntx_swizzle_and_replace();
     test_runtime_version_and_requirements();
+    test_npdm_patcher_cpp();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

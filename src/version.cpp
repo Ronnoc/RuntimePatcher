@@ -23,20 +23,34 @@ const char* runtime_version() { return FEFW_VERSION_FULL; }
 
 namespace {
 char g_notice[96];
-char g_info[160];
-}  // namespace
+char g_alert[96];
+char g_info[256];
 
-void set_runtime_notice(const char* text) {
-    std::snprintf(g_notice, sizeof(g_notice), "%s", text ? text : "");
-    if (g_notice[0]) {
+void rebuild_runtime_info() {
+    if (g_alert[0] && g_notice[0]) {
+        std::snprintf(g_info, sizeof(g_info), "RuntimePatcher %s (%s; %s)", FEFW_VERSION_FULL, g_alert, g_notice);
+    } else if (g_alert[0]) {
+        std::snprintf(g_info, sizeof(g_info), "RuntimePatcher %s (%s)", FEFW_VERSION_FULL, g_alert);
+    } else if (g_notice[0]) {
         std::snprintf(g_info, sizeof(g_info), "RuntimePatcher %s (%s)", FEFW_VERSION_FULL, g_notice);
     } else {
         std::snprintf(g_info, sizeof(g_info), "RuntimePatcher %s", FEFW_VERSION_FULL);
     }
 }
+}  // namespace
+
+void set_runtime_notice(const char* text) {
+    std::snprintf(g_notice, sizeof(g_notice), "%s", text ? text : "");
+    rebuild_runtime_info();
+}
+
+void set_runtime_alert(const char* text) {
+    std::snprintf(g_alert, sizeof(g_alert), "%s", text ? text : "");
+    rebuild_runtime_info();
+}
 
 const char* runtime_info_text() {
-    if (!g_info[0]) set_runtime_notice(nullptr);
+    if (!g_info[0]) rebuild_runtime_info();
     return g_info;
 }
 

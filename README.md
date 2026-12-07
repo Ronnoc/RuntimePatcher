@@ -80,14 +80,23 @@ python tools/build_emulator_mod.py all --deploy   # build foundation (NRO loader
 
 - **NRO loader (default):** `FEFW_RuntimePatcher` ships `exefs/<main build id>.ips`, `exefs/subsdk9` (the small
   unified bootstrap those branch into) and `romfs/fefw/runtime_patcher.nro|nrr`, loaded after boot through the game's
-  own `nn::ro`. Two mid-hook installation modes are supported:
-  - `--hook-mode static` (default): `exefs/<main build id>.ips` redirects both the 8 `nn::fs`/`nn::hid` PLT entries
-    and up to 144 static mid-function hook sites in `main`'s `.text` tail cave; no `main.npdm` patch required.
+  own `nn::ro`. Three mid-hook installation modes are supported:
+  - `--hook-mode hybrid` (default): `exefs/<main build id>.ips` keeps only the core runtime menu hooks (e.g. 6 sites:
+    `system_menu` + 5 Options-tab hooks) static, while all code plugins install unlimited mid-function hooks lazily at
+    runtime via `api->register_mid_hook_at()` (up to 262,144 sites across on-demand 64 KiB RW+RX pools, decoupled from
+    `FEFW_GAME_PROFILE`). Requires a KAC-patched `exefs/main.npdm` for code plugins; on emulators, if `main.npdm` is
+    missing, data mods and the Options > Mods menu still work and display a clear reminder while code plugins are
+    skipped cleanly (on real Horizon / Atmosphere with `.nro` code plugins installed, run `npdm_patcher` before
+    booting because unpermitted `svc 0x74` faults under Mesosphere; data-only setups without `.nro` plugins never
+    invoke `svc 0x74` and need no `main.npdm`). Public releases ship no game files — drag your own dumped vanilla
+    `main.npdm` (or game `exefs/` folder) onto the bundled `fefw_npdm_patcher.exe` (or run
+    `python npdm_patcher.py <vanilla main.npdm> exefs/main.npdm`). Pass `--no-npdm` to omit `exefs/main.npdm` when
+    building locally for redistribution.
   - `--hook-mode dynamic`: `exefs/<main build id>.ips` redirects **only** the 8 PLT entries (320 bytes, zero static
-    mid-hook IPS collisions) and packages a KAC-patched `exefs/main.npdm` (generated from your vanilla `main.npdm` by
-    `tools/npdm_patcher.py`) so `runtime_patcher.nro` installs mid-function hooks lazily at runtime via on-demand
-    64 KiB dual-mapped RW+RX trampoline pools and a lock-free chunked slot directory (no 128/1024 cap). Uses the
-    exact same unified `exefs/subsdk9` and plugin `.nro` files.
+    mid-hook IPS collisions) and installs all hooks dynamically via KAC-patched `exefs/main.npdm`.
+  - `--hook-mode static`: legacy IPS-only mode (up to 144 static mid-hook sites in `main`'s `.text` tail cave; no
+    `main.npdm` patch required).
+  All three modes share the exact same unified `exefs/subsdk9` and plugin `.nro` files.
   Atmosphere loads `subsdk9` from the add-on's exefs; Eden started from a loose exefs folder does not layer new exefs
   files, so deploy also copies `subsdk9` next to the game's `main` (`FEFW_GAME_EXEFS`). No rtld patch.
 - **Static loader (fallback):** `--loader static` installs `subsdk9` into the game's `exefs/`.
