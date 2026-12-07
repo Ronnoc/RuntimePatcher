@@ -15,6 +15,7 @@
 
 #include "fefw_foundation/plugin_api.h"
 #include "fefw_foundation/plugin_host_core.h"
+#include "fefw_foundation/version.h"
 #include "fefw_game_offsets.h"
 #include "nx_dynpatch.h"
 #include "nx_runtime.h"
@@ -256,32 +257,18 @@ const MidHookSiteDef kMidHookSites[] = {FEFW_MID_HOOK_SITES{"", 0, 0}};
 constexpr int kMidHookCount = static_cast<int>(sizeof(kMidHookSites) / sizeof(kMidHookSites[0])) - 1;
 
 #if defined(FEFW_HOOK_MODE_DYNAMIC) && FEFW_HOOK_MODE_DYNAMIC
+#define FEFW_HAS_DYN_HOOKS 1
+#else
+#define FEFW_HAS_DYN_HOOKS 0
+#endif
 
-int register_mid_hook_at(uintptr_t main_rel_va, uint32_t expected_insn, int32_t order, FefwMidHookFn fn, void* user) {
-    if (!fn) return 0;
-    lock(&g_reg_lock);
-    fefw_foundation::OrderedMidHookList* list = nullptr;
-    int slot = fefw_nx::dynpatch::install_site(main_rel_va, expected_insn, &list);
-    int ok = (slot >= 0 && list && list->insert(order, fn, user)) ? 1 : 0;
-    unlock(&g_reg_lock);
-    return ok;
-}
+#if !FEFW_HAS_DYN_HOOKS || (defined(FEFW_HOOK_MODE_HYBRID) && FEFW_HOOK_MODE_HYBRID)
+#define FEFW_HAS_STATIC_HOOKS 1
+#else
+#define FEFW_HAS_STATIC_HOOKS 0
+#endif
 
-int register_mid_hook_ordered(const char* name, int32_t order, FefwMidHookFn fn, void* user) {
-    if (!name || !fn) return 0;
-    int added = 0;
-    lock(&g_reg_lock);
-    for (int k = 0; k < kMidHookCount; ++k) {
-        if (strcmp(kMidHookSites[k].name, name) != 0) continue;
-        fefw_foundation::OrderedMidHookList* list = nullptr;
-        int slot = fefw_nx::dynpatch::install_site(kMidHookSites[k].va, kMidHookSites[k].insn, &list);
-        if (slot >= 0 && list && list->insert(order, fn, user)) ++added;
-    }
-    unlock(&g_reg_lock);
-    return added > 0;
-}
-
-#else  // Static IPS mid-hook mode
+#if FEFW_HAS_STATIC_HOOKS
 
 constexpr int kMidSlots = FEFW_MAX_MID_HOOKS;
 constexpr int kMaxActiveThreadsPerSite = 8;
@@ -293,31 +280,6 @@ uintptr_t current_thread_id() {
     uintptr_t tid = 0;
     asm volatile("mrs %0, tpidrro_el0" : "=r"(tid));
     return tid;
-}
-
-int register_mid_hook_at(uintptr_t main_rel_va, uint32_t expected_insn, int32_t order, FefwMidHookFn fn, void* user) {
-    if (!fn) return 0;
-    int added = 0;
-    lock(&g_reg_lock);
-    for (int k = 0; k < kMidHookCount; ++k) {
-        if (kMidHookSites[k].va != main_rel_va) continue;
-        if (expected_insn != 0 && kMidHookSites[k].insn != expected_insn) continue;
-        if (g_mid_hooks[k].insert(order, fn, user)) ++added;
-    }
-    unlock(&g_reg_lock);
-    return added > 0 ? 1 : 0;
-}
-
-int register_mid_hook_ordered(const char* name, int32_t order, FefwMidHookFn fn, void* user) {
-    if (!name || !fn) return 0;
-    int added = 0;
-    lock(&g_reg_lock);
-    for (int k = 0; k < kMidHookCount; ++k) {
-        if (strcmp(kMidHookSites[k].name, name) != 0) continue;
-        if (g_mid_hooks[k].insert(order, fn, user)) ++added;
-    }
-    unlock(&g_reg_lock);
-    return added > 0;
 }
 
 void run_mid_hooks(int slot, uint64_t* ctx) {
@@ -345,7 +307,56 @@ void run_mid_hooks(int slot, uint64_t* ctx) {
     }
 }
 
-#endif  // FEFW_HOOK_MODE_DYNAMIC
+#endif  // FEFW_HAS_STATIC_HOOKS
+
+int register_mid_hook_at(uintptr_t main_rel_va, uint32_t expected_insn, int32_t order, FefwMidHookFn fn, void* user) {
+    if (!fn) return 0;
+    int added = 0;
+    lock(&g_reg_lock);
+#if FEFW_HAS_STATIC_HOOKS
+    // Static IPS sites (all sites in static mode; runtime menu sites in hybrid mode) take priority so we never
+    // patch over an IPS branch with a dynamic trampoline (even when the static site's callback list is full).
+    bool matched_static = false;
+    for (int k = 0; k < kMidHookCount; ++k) {
+        if (kMidHookSites[k].va != main_rel_va) continue;
+        matched_static = true;
+        if (expected_insn != 0 && kMidHookSites[k].insn != expected_insn) {
+            unlock(&g_reg_lock);
+            return 0;
+        }
+        if (g_mid_hooks[k].insert(order, fn, user)) ++added;
+    }
+    if (matched_static) {
+        unlock(&g_reg_lock);
+        return added > 0 ? 1 : 0;
+    }
+#endif
+#if FEFW_HAS_DYN_HOOKS
+    fefw_foundation::OrderedMidHookList* list = nullptr;
+    int slot = fefw_nx::dynpatch::install_site(main_rel_va, expected_insn, &list);
+    if (slot >= 0 && list && list->insert(order, fn, user)) ++added;
+#endif
+    unlock(&g_reg_lock);
+    return added > 0 ? 1 : 0;
+}
+
+int register_mid_hook_ordered(const char* name, int32_t order, FefwMidHookFn fn, void* user) {
+    if (!name || !fn) return 0;
+    int added = 0;
+    lock(&g_reg_lock);
+    for (int k = 0; k < kMidHookCount; ++k) {
+        if (strcmp(kMidHookSites[k].name, name) != 0) continue;
+#if FEFW_HAS_STATIC_HOOKS
+        if (g_mid_hooks[k].insert(order, fn, user)) ++added;
+#elif FEFW_HAS_DYN_HOOKS
+        fefw_foundation::OrderedMidHookList* list = nullptr;
+        int slot = fefw_nx::dynpatch::install_site(kMidHookSites[k].va, kMidHookSites[k].insn, &list);
+        if (slot >= 0 && list && list->insert(order, fn, user)) ++added;
+#endif
+    }
+    unlock(&g_reg_lock);
+    return added > 0;
+}
 
 int register_mid_hook(const char* name, FefwMidHookFn fn, void* user) {
     return register_mid_hook_ordered(name, 0, fn, user);
@@ -412,7 +423,7 @@ bool ensure_config_tab_hooks() {
         bool found = false;
         for (int k = 0; k < kMidHookCount; ++k) {
             if (strcmp(kMidHookSites[k].name, kSpecs[i].name) != 0) continue;
-#if defined(FEFW_HOOK_MODE_DYNAMIC) && FEFW_HOOK_MODE_DYNAMIC
+#if FEFW_HAS_DYN_HOOKS && !FEFW_HAS_STATIC_HOOKS
             if (!fefw_nx::dynpatch::can_install_site(kMidHookSites[k].va, kMidHookSites[k].insn)) {
                 found = false;
                 break;
@@ -616,18 +627,39 @@ void fefw_nx::note_game_file(const char* vpath) {
 }
 
 void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginListFn list_dir) {
+    uintptr_t mb = main_base();
+#if FEFW_HAS_STATIC_HOOKS
+    // Static / Hybrid mode: always arm the core runtime menu hooks (System menu + Options > Mods info row)
+    // unconditionally, even for data-only setups (0 .nro plugins) or when code plugins don't register a Mods tab.
+    register_mid_hook("system_menu", &on_system_menu, nullptr);
+    ensure_config_tab_hooks();
+#endif
+
     char dir[96];
     snprintf(dir, sizeof(dir), "%s:/fefw/plugins", mount);
     static ListCtx list;  // large: keep off the (game) stack
     list.count = 0;
-    if (!list_dir(dir, &collect_nro, &list) || list.count == 0) return;
+    if (!list_dir(dir, &collect_nro, &list) || list.count == 0) {
+        __atomic_store_n(&g_plugins_loaded, 1, __ATOMIC_RELEASE);
+        return;
+    }
     sort_plugin_names(list);
 
-    uintptr_t mb = main_base();
-#if defined(FEFW_HOOK_MODE_DYNAMIC) && FEFW_HOOK_MODE_DYNAMIC
-    fefw_nx::dynpatch::init(mb, static_cast<size_t>(FEFW_MAIN_TEXT_SIZE));
-#endif
+#if FEFW_HAS_DYN_HOOKS
+    if (!fefw_nx::dynpatch::init(mb, static_cast<size_t>(FEFW_MAIN_TEXT_SIZE))) {
+        log("dynpatch: unavailable (unpatched exefs/main.npdm); skipping %d code plugin(s) to avoid partial "
+            "initialization (run fefw_npdm_patcher on your vanilla main.npdm)",
+            list.count);
+        fefw_foundation::set_runtime_alert("patch main.npdm for code mods");
+        __atomic_store_n(&g_plugins_loaded, 1, __ATOMIC_RELEASE);
+        return;
+    }
+#if !FEFW_HAS_STATIC_HOOKS
+    // Pure dynamic mode: arm the runtime menu hooks once dynpatch is ready.
     register_mid_hook("system_menu", &on_system_menu, nullptr);
+    ensure_config_tab_hooks();
+#endif
+#endif
     g_api.version = FEFW_PLUGIN_API_VERSION;
     g_api.size = sizeof(FefwApi);
     g_api.main_base = mb;
@@ -760,7 +792,7 @@ FEFW_EXPORT void fefw_hid_GetNpadStateFullKey(nn::hid::NpadFullKeyState* s, cons
 }
 #endif
 
-#if !(defined(FEFW_HOOK_MODE_DYNAMIC) && FEFW_HOOK_MODE_DYNAMIC)
+#if FEFW_HAS_STATIC_HOOKS
 // Mid-function hook entry points, one per profile slot (the bootstrap looks them up by name).
 #define FEFW_MID_ENTRY(k) \
     FEFW_EXPORT void fefw_mid_##k(uint64_t* ctx) { if ((k) < kMidHookCount) run_mid_hooks((k), ctx); }

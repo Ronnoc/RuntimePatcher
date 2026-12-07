@@ -253,8 +253,8 @@ def _enc_br(rn):
     return 0xD61F0000 | (rn << 5)
 
 
-def build(nx_dir, out_dir, profile, clang, lld, mount="Contents", hook_mode="static"):
-    if hook_mode not in ("static", "dynamic"):
+def build(nx_dir, out_dir, profile, clang, lld, mount="Contents", hook_mode="hybrid"):
+    if hook_mode not in ("hybrid", "static", "dynamic"):
         raise SystemExit(f"[!] invalid hook_mode: {hook_mode}")
     boot_dir = os.path.join(nx_dir, "boot")
     os.makedirs(out_dir, exist_ok=True)
@@ -262,9 +262,10 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents", hook_mode="sta
     m = profile["main"]
     syms_off = profile["sdk"]["syms"]
     offs = {macro: syms_off[name] for macro, name in SDK_SYMS.items()}
-    mid_hooks = profile["mid_hooks"] if hook_mode == "static" else []
-    if hook_mode == "static" and len(mid_hooks) > MAX_MID_HOOKS:
-        raise SystemExit(f"[!] too many static mid hooks ({len(mid_hooks)} > {MAX_MID_HOOKS}); use --hook-mode dynamic")
+    mid_hooks = profile["mid_hooks"] if hook_mode in ("static", "hybrid") else []
+    if mid_hooks and len(mid_hooks) > MAX_MID_HOOKS:
+        raise SystemExit(f"[!] too many static mid hooks ({len(mid_hooks)} > {MAX_MID_HOOKS}); "
+                         f"keep only runtime hooks in the profile or use --hook-mode dynamic")
     for key in ("mod0", "text_pages", "slot_va"):
         if key not in m:
             raise SystemExit(f"[!] game profile missing main.{key}; rebuild it from the game exefs (--game-exefs + --hooks)")

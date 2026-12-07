@@ -58,8 +58,11 @@ inline RuntimeRequirement check_runtime_requirement(const std::string& spec, con
     return compare_semver(cur, need) < 0 ? RuntimeRequirement::TooOld : RuntimeRequirement::Ok;
 }
 
-// Text of the RuntimePatcher row in the Options "Mods" tab: "RuntimePatcher <version>" plus the notice, if any.
-void set_runtime_notice(const char* text);  // e.g. "2 mods need a newer version"; nullptr clears it
+// Text of the RuntimePatcher row in the Options "Mods" tab: "RuntimePatcher <version>" plus any notice/alert.
+// `set_runtime_notice` is updated by the VFS overlay (e.g. "2 mods need a newer version"); `set_runtime_alert`
+// holds a sticky host-level diagnostic (e.g. missing patched main.npdm) that is preserved across notice updates.
+void set_runtime_notice(const char* text);  // nullptr clears the VFS notice
+void set_runtime_alert(const char* text);   // nullptr clears the host alert
 const char* runtime_info_text();
 
 }  // namespace fefw_foundation
