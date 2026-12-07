@@ -4,7 +4,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
-<!-- release: minor -->
+## [0.6.0]
 
 ### Decoupled hybrid dynamic hooks & clean-room NPDM patcher
 - Added `--hook-mode hybrid` as the new default for the Switch/emulator NRO build: the `main` IPS keeps only the
