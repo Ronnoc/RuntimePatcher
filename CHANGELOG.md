@@ -2,6 +2,11 @@
 
 All notable changes to this project are documented here. Versions follow [Semantic Versioning](https://semver.org/).
 
+> **ABI compatibility policy:** `FefwApi` (`FEFW_PLUGIN_API_VERSION = 3`) and `FefwHostGameConfig`
+> (`FEFW_NXMOD_HOST_ABI_VERSION = 1`) are strictly append-only. Any release that breaks binary compatibility
+> includes a **`### Breaking changes`** subsection; releases without one remain backward-compatible with plugins
+> built against earlier `0.3.x+` releases (see [`docs/PLUGIN_ABI.md`](docs/PLUGIN_ABI.md)).
+
 ## [Unreleased]
 
 ## [0.6.0]

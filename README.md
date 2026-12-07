@@ -62,7 +62,8 @@ To hear about new releases: on GitHub, **Watch > Custom > Releases**.
 - **Vanilla data stays intact.** New table rows are appended; existing rows and indices are never moved.
 - **No game file changes.** The default loader is a small `main` IPS that loads `runtime_patcher.nro` through
   the game's own `nn::ro`. A static `subsdk9` loader is available as a fallback.
-- **Plugins.** Mods can ship native code plugins (see [`include/fefw_foundation/plugin_api.h`](include/fefw_foundation/plugin_api.h)).
+- **Plugins.** Mods can ship native code plugins (see [`include/fefw_foundation/plugin_api.h`](include/fefw_foundation/plugin_api.h)
+  and [`docs/PLUGIN_ABI.md`](docs/PLUGIN_ABI.md) for ABI guarantees, version history, and minimal examples).
 - **Host library.** The C++20 core (`fefw_class_foundation`) also builds on PC for tooling, e.g. `fefw_table_dump`.
 
 ---
@@ -149,6 +150,10 @@ Install it as `<mods>/FEFW_RuntimePatcher/exefs/fefw_runtime_patcher.dll` and pu
 installed mod's `romfs/` and registers a file edit for each file the mods patch; the runtime hands over each file as
 it stands (the game's or another RomFS mod's) and serves the patched bytes. No game profile is needed.
 Native plugins (`romfs/fefw/plugins/*.nro`) are Switch code and are not loaded on PC.
+PC code plugins attach to the singleton `FefwApi` host via `fefw_nxmod_host_attach` (see
+[`docs/PLUGIN_ABI.md`](docs/PLUGIN_ABI.md)). Standalone PC DLLs that call `NxModApi` directly do not depend on
+RuntimePatcher's host ABI. Whenever you update the PC recompilation runtime or add/update a mod with `.sites` files,
+re-run the launcher's **Set up** step so all hook sites are lifted.
 
 ## Repository layout
 
@@ -168,6 +173,7 @@ tests/unit_tests.cpp       host unit tests (ctest)
 docs/ADDING_A_NEW_CLASS.md step-by-step class authoring guide + pitfalls
 docs/TABLE_FORMAT.md       GameData table (.bin) container format
 docs/GAME_PROFILE.md       game-version-specific values: hooks file, saved profile, CI secret
+docs/PLUGIN_ABI.md         plugin & PC host ABI guarantees, version matrix, migration examples
 tools/game_profile.py      game profile helpers (encode a profile for the CI secret)
 ```
 
@@ -215,7 +221,9 @@ Releases are automated (`.github/workflows/auto-release.yml`, [`tools/release_pr
 
 1. Every change adds a line under `## [Unreleased]` in [`CHANGELOG.md`](CHANGELOG.md) (CI asks for it). A change
    that needs a minor version (new API, new manifest key, behaviour change) also adds `<!-- release: minor -->`
-   there; otherwise the next release is a patch. (`major` = breaking; before 1.0 it bumps the minor number.)
+   there; otherwise the next release is a patch. (`major` = breaking; before 1.0 it bumps the minor number. Any
+   ABI-breaking release must also include a `### Breaking changes` subsection — see
+   [`docs/PLUGIN_ABI.md`](docs/PLUGIN_ABI.md).)
 2. On every push to `main` the Auto release workflow opens or updates the **release PR** `release: vX.Y.Z`
    (branch `release/next`): `VERSION` bumped and the Unreleased notes moved under `## [X.Y.Z]`.
 3. **Merge the release PR when you want to release.** The workflow then tags `vX.Y.Z` and runs the Release workflow:

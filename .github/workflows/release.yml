@@ -153,7 +153,14 @@ jobs:
             echo "Atmosphere users installing \`.nro\` code plugins must apply this NPDM patch before booting."
             echo
             echo "PC recompilation runtimes: unzip \`FEFW_RuntimePatcher-pc-$VERSION.zip\` into the runtime's mods folder"
-            echo "(\`<mods>/FEFW_RuntimePatcher/exefs/fefw_runtime_patcher.dll\`)."
+            echo "(\`<mods>/FEFW_RuntimePatcher/exefs/fefw_runtime_patcher.dll\`). After updating the PC runtime or adding/updating"
+            echo "any mod that ships \`.sites\` files, re-run the launcher's **Set up** step so all hook sites are lifted."
+            echo
+            echo "### ABI compatibility"
+            echo "\`FefwApi\` (v3) and PC \`FefwHostGameConfig\` (v1) are strictly append-only and backward-compatible with"
+            echo "plugins built for earlier \`0.3.x+\` releases unless a **Breaking changes** section is listed above."
+            echo "Standalone PC DLLs that call \`NxModApi\` directly do not depend on RuntimePatcher's host ABI. See"
+            echo "[\`docs/PLUGIN_ABI.md\`](https://github.com/Ronnoc/RuntimePatcher/blob/v$VERSION/docs/PLUGIN_ABI.md)."
             echo
             echo "### Which RuntimePatcher is newer?"
             echo "Every package has \`FEFW_RuntimePatcher/version.json\`, and the in-game Options > Mods tab and the log show"
