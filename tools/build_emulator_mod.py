@@ -1153,7 +1153,7 @@ def build_mods(jobs: int = None):
         # Both PC and Switch discover mod manifests through romfs/GameData/Classes/<id>.json.
         has_overlay = bool(
             m.get("classes") or m.get("table_patches") or m.get("msbt_patches") or m.get("bntx_patches")
-            or m.get("file_aliases") or m.get("bntx_aliases") or m.get("voice_index_patches")
+            or m.get("sarc_patches") or m.get("file_aliases") or m.get("bntx_aliases") or m.get("voice_index_patches")
             or m.get("zstd_deltas")
         )
         if has_overlay:
@@ -1192,10 +1192,16 @@ def build_mods(jobs: int = None):
         for rel in ph_rels:
             kept.add(os.path.normcase(rel))
         res_src = os.path.join(m["_mod_dir"], "resources")
-        if os.path.isdir(res_src) and has_overlay:  # resources/*.swizzled (icons, faces, ...)
+        if os.path.isdir(res_src) and has_overlay:  # resources/*.swizzled, *.bflyt, *.bflan, ...
             res_dst = os.path.join(classes_dir, "resources")
+            sarc_res = set()
+            for _arc, _members in (m.get("sarc_patches") or {}).items():
+                if isinstance(_members, dict):
+                    for _mv in _members.values():
+                        if isinstance(_mv, str) and _mv:
+                            sarc_res.add(_mv)
             for fn in os.listdir(res_src):
-                if fn.endswith(".swizzled"):
+                if fn.endswith((".swizzled", ".bflyt", ".bflan")) or fn in sarc_res:
                     os.makedirs(res_dst, exist_ok=True)
                     dst_f = os.path.join(res_dst, fn)
                     _copy_if_changed(os.path.join(res_src, fn), dst_f)

@@ -2428,6 +2428,127 @@ void test_npdm_patcher_cpp() {
     CHECK(!fefw_foundation::npdm::patch_npdm_bytes(nullptr, 0x100u, &out, &err));
 }
 
+static void test_sarc_file_patches() {
+    // Build a minimal uncompressed SARC containing one BNTX member and one layout member,
+    // compress it with zstd, then replace the existing member and insert a new member via sarc_patches.
+    auto make_sarc = [](const std::vector<std::pair<std::string, std::vector<uint8_t>>>& items) {
+        const uint32_t key = 0x65;
+        auto hash_fn = [&](const std::string& s) {
+            uint32_t h = 0;
+            for (unsigned char c : s) h = h * key + c;
+            return h;
+        };
+        struct Rec { uint32_t h; std::string name; std::vector<uint8_t> data; uint32_t attr; uint32_t b, e; };
+        std::vector<Rec> recs;
+        for (const auto& kv : items) recs.push_back({hash_fn(kv.first), kv.first, kv.second, 0, 0, 0});
+        std::sort(recs.begin(), recs.end(), [](const Rec& a, const Rec& b) { return a.h < b.h; });
+        std::vector<uint8_t> sfnt;
+        for (auto& r : recs) {
+            r.attr = 0x01000000u | static_cast<uint32_t>(sfnt.size() / 4);
+            sfnt.insert(sfnt.end(), r.name.begin(), r.name.end());
+            sfnt.push_back(0);
+            while (sfnt.size() & 3u) sfnt.push_back(0);
+        }
+        uint32_t data_off = 0x1000;
+        std::vector<uint8_t> blob;
+        for (auto& r : recs) {
+            size_t align = (r.data.size() >= 8 && std::memcmp(r.data.data(), "BNTX\0\0\0\0", 8) == 0) ? 0x1000 : 0x100;
+            size_t pos = (blob.size() + align - 1) & ~(align - 1);
+            blob.resize(pos, 0);
+            r.b = static_cast<uint32_t>(blob.size());
+            blob.insert(blob.end(), r.data.begin(), r.data.end());
+            r.e = static_cast<uint32_t>(blob.size());
+        }
+        std::vector<uint8_t> out;
+        auto p16 = [&](uint16_t v) { out.push_back(v & 0xFF); out.push_back(v >> 8); };
+        auto p32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) out.push_back((v >> (i * 8)) & 0xFF); };
+        out.insert(out.end(), {'S','A','R','C'}); p16(0x14); p16(0xFEFF);
+        p32(data_off + static_cast<uint32_t>(blob.size())); p32(data_off); p16(0x0100); p16(0);
+        out.insert(out.end(), {'S','F','A','T'}); p16(0x0C); p16(static_cast<uint16_t>(recs.size())); p32(key);
+        for (const auto& r : recs) { p32(r.h); p32(r.attr); p32(r.b); p32(r.e); }
+        out.insert(out.end(), {'S','F','N','T'}); p16(0x08); p16(0);
+        out.insert(out.end(), sfnt.begin(), sfnt.end());
+        out.resize(data_off, 0);
+        out.insert(out.end(), blob.begin(), blob.end());
+        return out;
+    };
+
+    std::vector<uint8_t> dummy_bntx = {'B','N','T','X',0,0,0,0,1,2,3,4};
+    std::vector<uint8_t> orig_lyt = {'F','L','Y','T',0xFF,0xFE,0x14,0x00};
+    std::vector<uint8_t> base_raw = make_sarc({
+        {"timg/__Combined.bntx", dummy_bntx},
+        {"blyt/Orig.bflyt", orig_lyt},
+    });
+    std::vector<uint8_t> base_zst;
+    std::string err;
+    CHECK(zstd_compress(base_raw.data(), base_raw.size(), base_zst, 1, &err));
+
+    std::vector<uint8_t> repl_lyt = {'F','L','Y','T',0x11,0x22,0x33,0x44};
+    std::vector<uint8_t> added_anim = {'F','L','A','N',0xAA,0xBB,0xCC,0xDD};
+
+    // Exercise through VfsOverlayPlan ("sarc_patches")
+    const std::string manifest = R"({
+      "id": "sarc_ut",
+      "sarc_patches": {
+        "/Layout/Test.arc.zst": {
+          "blyt/Orig.bflyt": "Orig.bflyt",
+          "anim/New.bflan": "New.bflan"
+        }
+      }
+    })";
+    HostFs fs;
+    fs.list_dir = [&](const std::string& dir, std::vector<HostDirEntry>& out) {
+        if (dir == "/m/GameData/Classes") {
+            out = {{"sarc_ut.json", false}};
+            return true;
+        }
+        return false;
+    };
+    fs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+        if (p == "/m/GameData/Classes/sarc_ut.json") { out.assign(manifest.begin(), manifest.end()); return true; }
+        if (p == "/m/GameData/Classes/resources/Orig.bflyt") { out = repl_lyt; return true; }
+        if (p == "/m/GameData/Classes/resources/New.bflan") { out = added_anim; return true; }
+        return false;
+    };
+
+    VfsOverlayPlan plan;
+    CHECK(plan_vfs_overlays({"/m"}, fs, plan, &err));
+    CHECK(plan.targets("/Layout/Test.arc.zst"));
+    auto read_base = [&](const std::string& vp, std::vector<uint8_t>& out) {
+        if (vp == "/Layout/Test.arc.zst") { out = base_zst; return true; }
+        return false;
+    };
+    std::vector<uint8_t> synth_zst;
+    CHECK(synthesize_vfs_file(plan, "/Layout/Test.arc.zst", read_base, synth_zst, &err));
+
+    std::vector<uint8_t> synth_raw;
+    CHECK(zstd_decompress(synth_zst.data(), synth_zst.size(), synth_raw, &err));
+    CHECK(synth_raw.size() >= 0x30 && std::memcmp(synth_raw.data(), "SARC", 4) == 0);
+    auto u16 = [&](size_t o) { uint16_t v = 0; std::memcpy(&v, synth_raw.data() + o, 2); return v; };
+    auto u32 = [&](size_t o) { uint32_t v = 0; std::memcpy(&v, synth_raw.data() + o, 4); return v; };
+    uint32_t data_off = u32(12);
+    uint16_t cnt = u16(0x14 + 6);
+    CHECK(cnt == 3);
+    size_t sfnt_off = 0x14 + 0x0C + cnt * 0x10;
+    std::map<std::string, std::vector<uint8_t>> got;
+    uint32_t prev_h = 0;
+    for (uint16_t i = 0; i < cnt; ++i) {
+        size_t no = 0x14 + 0x0C + i * 0x10;
+        uint32_t h = u32(no);
+        uint32_t attr = u32(no + 4);
+        uint32_t b = u32(no + 8);
+        uint32_t e = u32(no + 12);
+        CHECK(i == 0 || h >= prev_h);
+        prev_h = h;
+        const char* nm = reinterpret_cast<const char*>(synth_raw.data() + sfnt_off + 8 + (attr & 0xFFFFFFu) * 4u);
+        got[nm] = std::vector<uint8_t>(synth_raw.begin() + data_off + b, synth_raw.begin() + data_off + e);
+        if (std::string(nm) == "timg/__Combined.bntx") CHECK(((data_off + b) & 0xFFFu) == 0);
+    }
+    CHECK(got["timg/__Combined.bntx"] == dummy_bntx);
+    CHECK(got["blyt/Orig.bflyt"] == repl_lyt);
+    CHECK(got["anim/New.bflan"] == added_anim);
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -2458,6 +2579,7 @@ int main() {
     test_v13_bntx_swizzle_and_replace();
     test_runtime_version_and_requirements();
     test_npdm_patcher_cpp();
+    test_sarc_file_patches();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

@@ -70,4 +70,13 @@ bool list_bntx_textures(const std::vector<uint8_t>& input_bntx_or_zst,
                         std::vector<std::string>& out_texture_names,
                         std::string* err = nullptr);
 
+// Replaces or inserts arbitrary member files inside a SARC archive (raw SARC or zstd-compressed .arc.zst).
+// `file_patches` maps internal SARC member paths (e.g. "blyt/Foo.bflyt") to replacement/new file bytes.
+// Rebuilds SFAT (sorted by SARC hash with collision counts) and SFNT, preserving 0x1000 alignment for BNTX
+// members and 0x100 alignment for other members. Preserves whether the input was zstd-compressed.
+bool patch_sarc_files(const std::vector<uint8_t>& input_sarc_or_zst,
+                      const std::map<std::string, std::vector<uint8_t>>& file_patches,
+                      std::vector<uint8_t>& output_sarc_or_zst,
+                      std::string* err = nullptr);
+
 }  // namespace fefw_foundation

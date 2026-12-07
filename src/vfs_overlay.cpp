@@ -1425,6 +1425,8 @@ struct VfsOverlayPlan::Impl {
     std::map<std::string, std::map<std::string, MsbtAtrSpec>> msbt_atr;
     // Generic texture additions/replacements in SARC/BNTX archives: vpath -> patches
     std::map<std::string, std::vector<BntxTexturePatch>> bntx_patches;
+    // Generic SARC archive member replacements/insertions: vpath -> { member_path -> bytes }
+    std::map<std::string, std::map<std::string, std::vector<uint8_t>>> sarc_patches;
     // Standalone BNTX (.bntx / .bntx.zst) pixel replacements: vpath -> patches
     std::map<std::string, std::vector<BntxTexturePatch>> bntx_replace;
     // Generic pass-through file aliases: target_vpath -> source_vpath
@@ -1636,6 +1638,22 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
             }
         }
 
+        // Generic SARC archive member replacements/insertions:
+        // "sarc_patches": { "/Layout/Common.arc.zst": { "blyt/Foo.bflyt": "<file in resources/>", ... } }
+        if (const auto* sp = m.manifest.get("sarc_patches"); sp && sp->is_obj()) {
+            for (const auto& [vpath_raw, members] : sp->obj_val) {
+                if (!members.is_obj() || vpath_raw.empty()) continue;
+                std::string vpath = normalize_vpath(vpath_raw);
+                for (const auto& [member_name, res_val] : members.obj_val) {
+                    if (member_name.empty() || !res_val.is_str() || res_val.str_val.empty()) continue;
+                    std::vector<uint8_t> bytes;
+                    if (read_mod_res(m, res_val.str_val, bytes) && !bytes.empty()) {
+                        I.sarc_patches[vpath][member_name] = std::move(bytes);
+                    }
+                }
+            }
+        }
+
         // Standalone BNTX (.bntx / .bntx.zst) pixel replacements:
         // "bntx_replace": { "/Path/Tex.bntx.zst": [
         //      { "name": "*" | "TexName", "data": "<file in resources/>", "linear"?: "rgba8"|"bc7", "width"?: W, "height"?: H } ] }
@@ -1790,6 +1808,7 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
     if (!job_icon_patches.empty()) T.insert("/Layout/Textures/Icon_Job.arc.zst");
     if (!skill_icon_patches.empty()) T.insert("/Layout/Textures/Icon_Skill.arc.zst");
     for (const auto& kv : I.bntx_patches) T.insert(kv.first);
+    for (const auto& kv : I.sarc_patches) T.insert(kv.first);
     for (const auto& kv : I.bntx_replace) T.insert(kv.first);
     for (const auto& kv : I.file_aliases) T.insert(kv.first);
     for (const auto& kv : I.bntx_aliases) T.insert(kv.first);
@@ -2019,6 +2038,15 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
                     }
                 }
             }
+        }
+    }
+
+    // 5b. generic SARC archive member patches (sarc_patches)
+    if (auto sp = I.sarc_patches.find(vpath); sp != I.sarc_patches.end()) {
+        std::vector<uint8_t> base, patched;
+        if (resolve_input_bytes(base) && patch_sarc_files(base, sp->second, patched, err)) {
+            out = std::move(patched);
+            have = true;
         }
     }
 
