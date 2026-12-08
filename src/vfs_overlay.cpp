@@ -908,6 +908,9 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
                 for (const auto& rj : rs->arr_val) {
                     if (!rj.is_obj()) continue;
                     apply_columns_to_row(sheet, base[idx], &rj);
+                    if (const auto* rk = rj.get("_row_key"); rk && rk->is_str() && !rk->str_val.empty()) {
+                        base[idx].key = rk->str_val;
+                    }
                     ++idx;
                 }
             }
@@ -945,6 +948,8 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
                 if (is_upsert) {
                     apply_columns_to_row(sheet, *matched, op.get("columns"));
                     apply_column_ops_to_row(sheet, *matched, op.get("column_ops"));
+                    std::string rk = op.str_or("row_key");
+                    if (!rk.empty()) matched->key = std::move(rk);
                 }
                 continue;
             }
@@ -963,6 +968,8 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
             if (TableRow* row = sheet.insert_group_row(group, proto, is_upsert)) {
                 for (auto& [ci, v] : new_vals) row->values[ci] = std::move(v);
                 apply_column_ops_to_row(sheet, *row, op.get("column_ops"));
+                std::string rk = op.str_or("row_key");
+                if (!rk.empty()) row->key = std::move(rk);
             }
         } else if (type == "DELETE_ROW") {
             std::string key = op.str_or("target_key");
@@ -1005,7 +1012,11 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
                 for (const auto& rj : rs->arr_val) {
                     if (!rj.is_obj()) continue;
                     TableRow nr = blank;
+                    nr.key.clear();
                     apply_columns_to_row(sheet, nr, &rj);
+                    if (const auto* rk = rj.get("_row_key"); rk && rk->is_str() && !rk->str_val.empty()) {
+                        nr.key = rk->str_val;
+                    }
                     new_rows.push_back(std::move(nr));
                 }
             }

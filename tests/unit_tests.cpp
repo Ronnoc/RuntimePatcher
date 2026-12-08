@@ -2823,11 +2823,16 @@ static void test_sarc_bnsh_alignment_and_batch_group_ops() {
             "clone_group_index": 0,
             "rows": [
               { "Item": "IID_New1", "Stock": 10 },
-              { "Item": "IID_New2", "Stock": 20, "Flag": 7 }
+              { "_row_key": "CustomRow_Tag2", "Item": "IID_New2", "Stock": 20, "Flag": 7 }
             ] },
           { "op": "APPEND_GROUP_ROWS", "sheet": 0, "group": "Shop_New",
             "rows": [
               { "Item": "IID_Fresh", "Stock": 1, "Flag": 3 }
+            ] },
+          { "op": "SET_GROUP_ROWS", "sheet": 0, "group": "Shop_CustomKeys", "proto_group": "Shop_A",
+            "rows": [
+              { "_row_key": "SpecialKey_01", "Item": "IID_Custom1", "Stock": 2, "Flag": 4 },
+              { "Item": "IID_DefaultKey", "Stock": 3, "Flag": 5 }
             ] }
         ]
       }
@@ -2856,17 +2861,21 @@ static void test_sarc_bnsh_alignment_and_batch_group_ops() {
                               synth, &err));
     std::vector<GameTable> res;
     CHECK(GameTable::read_sheets(synth, res, true, &err));
-    CHECK(res.size() == 1 && res[0].groups.size() == 2 && res[0].rows.size() == 5);
-    if (res.size() == 1 && res[0].rows.size() == 5) {
+    CHECK(res.size() == 1 && res[0].groups.size() == 3 && res[0].rows.size() == 7);
+    if (res.size() == 1 && res[0].rows.size() == 7) {
         // Occurrence 0 patched to Stock=99; occurrence 1 untouched at Stock=5!
         CHECK(res[0].rows[0].values[0].str_val == "IID_Seal" && res[0].rows[0].values[1].int_val == 99);
         CHECK(res[0].rows[1].values[0].str_val == "IID_Seal" && res[0].rows[1].values[1].int_val == 5);
-        // Batched APPEND_GROUP_ROWS cloned Flag=1 from group row 0 for IID_New1 and overrode Flag=7 for IID_New2
-        CHECK(res[0].rows[2].values[0].str_val == "IID_New1" && res[0].rows[2].values[1].int_val == 10 && res[0].rows[2].values[2].int_val == 1);
-        CHECK(res[0].rows[3].values[0].str_val == "IID_New2" && res[0].rows[3].values[1].int_val == 20 && res[0].rows[3].values[2].int_val == 7);
+        // Batched APPEND_GROUP_ROWS cloned Flag=1 from group row 0 for IID_New1 and overrode Flag=7 + custom _row_key for IID_New2
+        CHECK(res[0].rows[2].key == "Shop_A" && res[0].rows[2].values[0].str_val == "IID_New1" && res[0].rows[2].values[1].int_val == 10 && res[0].rows[2].values[2].int_val == 1);
+        CHECK(res[0].rows[3].key == "CustomRow_Tag2" && res[0].rows[3].group == "Shop_A" && res[0].rows[3].values[0].str_val == "IID_New2" && res[0].rows[3].values[1].int_val == 20 && res[0].rows[3].values[2].int_val == 7);
         // New group Shop_New created cleanly
         CHECK(res[0].groups[1].key == "Shop_New" && res[0].groups[1].count == 1);
-        CHECK(res[0].rows[4].group == "Shop_New" && res[0].rows[4].values[0].str_val == "IID_Fresh" && res[0].rows[4].values[2].int_val == 3);
+        CHECK(res[0].rows[4].key == "Shop_New" && res[0].rows[4].group == "Shop_New" && res[0].rows[4].values[0].str_val == "IID_Fresh" && res[0].rows[4].values[2].int_val == 3);
+        // SET_GROUP_ROWS preserves optional per-row _row_key and defaults omitted keys to group name
+        CHECK(res[0].groups[2].key == "Shop_CustomKeys" && res[0].groups[2].count == 2);
+        CHECK(res[0].rows[5].key == "SpecialKey_01" && res[0].rows[5].group == "Shop_CustomKeys" && res[0].rows[5].values[0].str_val == "IID_Custom1");
+        CHECK(res[0].rows[6].key == "Shop_CustomKeys" && res[0].rows[6].group == "Shop_CustomKeys" && res[0].rows[6].values[0].str_val == "IID_DefaultKey");
     }
 }
 

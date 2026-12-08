@@ -700,7 +700,7 @@ bool GameTable::set_group_rows(const std::string& group_key, std::vector<TableRo
         rows.erase(rows.begin() + static_cast<std::ptrdiff_t>(pos), rows.begin() + static_cast<std::ptrdiff_t>(pos + n));
     }
     for (auto& r : new_rows) {
-        r.key = group_key;
+        if (r.key.empty()) r.key = group_key;
         r.group = group_key;
         r.header_count = 1;
     }
