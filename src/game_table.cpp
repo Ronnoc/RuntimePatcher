@@ -576,7 +576,12 @@ int GameTable::ensure_group(const std::string& group_key) {
 }
 
 TableRow* GameTable::insert_group_row(const std::string& group_key, const TableRow* proto, bool create_if_missing) {
-    if (!grouped || group_key.empty()) return nullptr;
+    return append_group_rows(group_key, proto, 1, create_if_missing);
+}
+
+TableRow* GameTable::append_group_rows(const std::string& group_key, const TableRow* proto, size_t count,
+                                       bool create_if_missing) {
+    if (!grouped || group_key.empty() || count == 0) return nullptr;
     size_t g = groups.size();
     for (size_t i = 0; i < groups.size(); ++i) {
         if (groups[i].key == group_key) {
@@ -599,7 +604,7 @@ TableRow* GameTable::insert_group_row(const std::string& group_key, const TableR
     nr.group = group_key;
     nr.header_count = 1;
     if (pos > 0) nr.line = rows[pos - 1].line;
-    rows.insert(rows.begin() + static_cast<std::ptrdiff_t>(pos), std::move(nr));
+    rows.insert(rows.begin() + static_cast<std::ptrdiff_t>(pos), count, nr);
     renumber_group(g);
     return &rows[pos];
 }

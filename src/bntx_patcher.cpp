@@ -910,8 +910,24 @@ struct SarcEntryView {
     uint32_t name_hash = 0;
     uint32_t file_attrs = 0;
     std::string name;
-    std::vector<uint8_t> bytes;
+    const uint8_t* view_ptr = nullptr;
+    size_t view_size = 0;
+    std::vector<uint8_t> bytes;  // non-empty only when replaced/inserted
+
+    const uint8_t* data_ptr() const { return !bytes.empty() ? bytes.data() : view_ptr; }
+    size_t data_size() const { return !bytes.empty() ? bytes.size() : view_size; }
 };
+
+int64_t sarc_member_align(const uint8_t* data, size_t size) {
+    if (data && size >= 8 &&
+        (std::memcmp(data, "BNTX\0\0\0\0", 8) == 0 || std::memcmp(data, "BNSH\0\0\0\0", 8) == 0)) {
+        return 0x1000;
+    }
+    if (data && size >= 4 && std::memcmp(data, "FFNT", 4) == 0) {
+        return 0x1000;
+    }
+    return 0x100;
+}
 
 uint32_t sarc_name_hash(const std::string& name, uint32_t key) {
     uint32_t h = 0;
@@ -977,8 +993,8 @@ bool parse_sarc_entries(const std::vector<uint8_t>& arc_data,
             if (err) *err = "SARC entry out of bounds";
             return false;
         }
-        ev.bytes.assign(arc_data.begin() + static_cast<std::ptrdiff_t>(data_offset + begin),
-                        arc_data.begin() + static_cast<std::ptrdiff_t>(data_offset + end));
+        ev.view_ptr = arc_data.data() + static_cast<size_t>(data_offset) + begin;
+        ev.view_size = static_cast<size_t>(end - begin);
         if ((ev.file_attrs & 0x01000000u) != 0) {
             size_t name_off = static_cast<size_t>(ev.file_attrs & 0x00FFFFFFu) * 4u;
             if (name_off < out_sfnt_tail.size()) {
@@ -989,7 +1005,7 @@ bool parse_sarc_entries(const std::vector<uint8_t>& arc_data,
                 ev.name.assign(s, slen);
             }
         }
-        bool is_bntx = (ev.bytes.size() >= 8 && std::memcmp(ev.bytes.data(), "BNTX\0\0\0\0", 8) == 0);
+        bool is_bntx = (ev.data_size() >= 8 && std::memcmp(ev.data_ptr(), "BNTX\0\0\0\0", 8) == 0);
         if (ev.name == "timg/__Combined.bntx" && is_bntx) {
             out_bntx_index = static_cast<int>(i);
         }
@@ -1023,18 +1039,19 @@ std::vector<uint8_t> rebuild_sarc_preserving_entries(uint32_t hash_key,
     if (data_offset < 0x1000u) data_offset = 0x1000u;
 
     std::vector<std::pair<uint32_t, uint32_t>> ranges(entries.size());
-    std::vector<uint8_t> data_blob;
+    size_t data_size_total = 0;
     for (size_t i = 0; i < entries.size(); ++i) {
-        int64_t align = (static_cast<int>(i) == bntx_index) ? 0x1000 : 0x100;
-        size_t aligned = static_cast<size_t>(round_up(static_cast<int64_t>(data_blob.size()), align));
-        if (aligned > data_blob.size()) data_blob.resize(aligned, 0);
-        uint32_t begin = static_cast<uint32_t>(data_blob.size());
-        data_blob.insert(data_blob.end(), entries[i].bytes.begin(), entries[i].bytes.end());
-        uint32_t end = static_cast<uint32_t>(data_blob.size());
+        int64_t align = (static_cast<int>(i) == bntx_index)
+                            ? 0x1000
+                            : sarc_member_align(entries[i].data_ptr(), entries[i].data_size());
+        size_t aligned = static_cast<size_t>(round_up(static_cast<int64_t>(data_size_total), align));
+        uint32_t begin = static_cast<uint32_t>(aligned);
+        uint32_t end = static_cast<uint32_t>(aligned + entries[i].data_size());
         ranges[i] = {begin, end};
+        data_size_total = end;
     }
 
-    uint32_t file_size = data_offset + static_cast<uint32_t>(data_blob.size());
+    uint32_t file_size = data_offset + static_cast<uint32_t>(data_size_total);
     std::vector<uint8_t> out;
     out.reserve(file_size);
     out.insert(out.end(), {'S', 'A', 'R', 'C'});
@@ -1061,7 +1078,13 @@ std::vector<uint8_t> rebuild_sarc_preserving_entries(uint32_t hash_key,
     put_u16(out, 0x00);
     out.insert(out.end(), sfnt_tail.begin(), sfnt_tail.begin() + static_cast<std::ptrdiff_t>(trimmed_sfnt));
     if (out.size() < data_offset) out.resize(data_offset, 0);
-    out.insert(out.end(), data_blob.begin(), data_blob.end());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        size_t abs_begin = static_cast<size_t>(data_offset) + ranges[i].first;
+        if (out.size() < abs_begin) out.resize(abs_begin, 0);
+        const uint8_t* ptr = entries[i].data_ptr();
+        size_t sz = entries[i].data_size();
+        if (ptr && sz > 0) out.insert(out.end(), ptr, ptr + sz);
+    }
     return out;
 }
 
@@ -1088,8 +1111,8 @@ bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
     }
 
     ParsedBntx doc;
-    const auto& bntx_in = entries[static_cast<size_t>(bntx_idx)].bytes;
-    if (!parse_bntx_raw(bntx_in.data(), bntx_in.size(), doc, err)) {
+    const auto& bntx_ev = entries[static_cast<size_t>(bntx_idx)];
+    if (!parse_bntx_raw(bntx_ev.data_ptr(), bntx_ev.data_size(), doc, err)) {
         return false;
     }
 
@@ -1102,6 +1125,8 @@ bool patch_sarc_bntx_archive(const std::vector<uint8_t>& input_arc_zst,
     if (entries.size() == 1 && entries[0].name == "timg/__Combined.bntx") {
         new_sarc = build_sarc(final_bntx);
     } else {
+        entries[static_cast<size_t>(bntx_idx)].view_ptr = nullptr;
+        entries[static_cast<size_t>(bntx_idx)].view_size = 0;
         entries[static_cast<size_t>(bntx_idx)].bytes = std::move(final_bntx);
         new_sarc = rebuild_sarc_preserving_entries(hash_key, sfnt_tail, entries, bntx_idx);
     }
@@ -1121,8 +1146,8 @@ bool list_sarc_bntx_textures(const std::vector<uint8_t>& input_arc_zst,
     if (!parse_sarc_entries(arc_data, hash_key, sfnt_tail, entries, bntx_idx, err)) return false;
 
     ParsedBntx doc;
-    const auto& bntx_in = entries[static_cast<size_t>(bntx_idx)].bytes;
-    if (!parse_bntx_raw(bntx_in.data(), bntx_in.size(), doc, err)) return false;
+    const auto& bntx_ev = entries[static_cast<size_t>(bntx_idx)];
+    if (!parse_bntx_raw(bntx_ev.data_ptr(), bntx_ev.data_size(), doc, err)) return false;
     for (const auto& t : doc.textures) out_texture_names.push_back(t.name);
     return true;
 }
@@ -1323,12 +1348,12 @@ bool patch_sarc_files(const std::vector<uint8_t>& input_sarc_or_zst,
         const std::string mod_suffix = sp.mod_id.empty() ? std::string() : (" from '" + sp.mod_id + "'");
         if (it != entries.end()) {
             if (notes && (sp.has_base_size || sp.has_base_crc32)) {
-                const size_t inc_size = it->bytes.size();
+                const size_t inc_size = it->data_size();
                 const bool size_mismatch = sp.has_base_size && (inc_size != sp.base_size);
                 uint32_t inc_crc = 0;
                 bool crc_mismatch = false;
                 if (sp.has_base_crc32) {
-                    inc_crc = crc32_ieee(it->bytes.data(), it->bytes.size());
+                    inc_crc = crc32_ieee(it->data_ptr(), inc_size);
                     crc_mismatch = (inc_crc != sp.base_crc32);
                 }
                 if (size_mismatch || crc_mismatch) {
@@ -1344,6 +1369,8 @@ bool patch_sarc_files(const std::vector<uint8_t>& input_sarc_or_zst,
                 }
             }
             it->bytes = sp.bytes;
+            it->view_ptr = nullptr;
+            it->view_size = 0;
         } else {
             if (notes && (sp.has_base_size || sp.has_base_crc32)) {
                 notes->push_back("[WARN] sarc_patches: " + target_label +
@@ -1398,20 +1425,17 @@ bool patch_sarc_files(const std::vector<uint8_t>& input_sarc_or_zst,
     if (data_offset < 0x1000u) data_offset = 0x1000u;
 
     std::vector<std::pair<uint32_t, uint32_t>> ranges(entries.size());
-    std::vector<uint8_t> data_blob;
+    size_t data_size_total = 0;
     for (size_t i = 0; i < entries.size(); ++i) {
-        const bool is_bntx =
-            (entries[i].bytes.size() >= 8 && std::memcmp(entries[i].bytes.data(), "BNTX\0\0\0\0", 8) == 0);
-        int64_t align = is_bntx ? 0x1000 : 0x100;
-        size_t aligned = static_cast<size_t>(round_up(static_cast<int64_t>(data_blob.size()), align));
-        if (aligned > data_blob.size()) data_blob.resize(aligned, 0);
-        uint32_t begin = static_cast<uint32_t>(data_blob.size());
-        data_blob.insert(data_blob.end(), entries[i].bytes.begin(), entries[i].bytes.end());
-        uint32_t end = static_cast<uint32_t>(data_blob.size());
+        int64_t align = sarc_member_align(entries[i].data_ptr(), entries[i].data_size());
+        size_t aligned = static_cast<size_t>(round_up(static_cast<int64_t>(data_size_total), align));
+        uint32_t begin = static_cast<uint32_t>(aligned);
+        uint32_t end = static_cast<uint32_t>(aligned + entries[i].data_size());
         ranges[i] = {begin, end};
+        data_size_total = end;
     }
 
-    uint32_t file_size = data_offset + static_cast<uint32_t>(data_blob.size());
+    uint32_t file_size = data_offset + static_cast<uint32_t>(data_size_total);
     std::vector<uint8_t> new_sarc;
     new_sarc.reserve(file_size);
     new_sarc.insert(new_sarc.end(), {'S', 'A', 'R', 'C'});
@@ -1438,7 +1462,13 @@ bool patch_sarc_files(const std::vector<uint8_t>& input_sarc_or_zst,
     put_u16(new_sarc, 0x00);
     new_sarc.insert(new_sarc.end(), final_sfnt.begin(), final_sfnt.begin() + static_cast<std::ptrdiff_t>(trimmed_sfnt));
     if (new_sarc.size() < data_offset) new_sarc.resize(data_offset, 0);
-    new_sarc.insert(new_sarc.end(), data_blob.begin(), data_blob.end());
+    for (size_t i = 0; i < entries.size(); ++i) {
+        size_t abs_begin = static_cast<size_t>(data_offset) + ranges[i].first;
+        if (new_sarc.size() < abs_begin) new_sarc.resize(abs_begin, 0);
+        const uint8_t* ptr = entries[i].data_ptr();
+        size_t sz = entries[i].data_size();
+        if (ptr && sz > 0) new_sarc.insert(new_sarc.end(), ptr, ptr + sz);
+    }
 
     if (compressed) {
         return zstd_compress(new_sarc.data(), new_sarc.size(), output_sarc_or_zst, 1, err);

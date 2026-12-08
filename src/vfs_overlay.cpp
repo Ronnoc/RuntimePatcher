@@ -846,29 +846,71 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
             apply_column_ops_to_row(sheet, *row, op.get("column_ops"));
         } else if (type == "PATCH_ROW_WHERE") {
             // Keyless rows matched by a column's value: { "op": "PATCH_ROW_WHERE", "sheet": 0, "match_column": 0,
-            //   "equals": "...", "columns": { "1": 1 } } -- patches every matching row
+            //   "equals": "...", "occurrence"?: 0, "columns": { "1": 1 } }
             int mc = resolve_column_val(sheet, op.get("match_column"), 0);
             std::string want = op.str_or("equals");
+            int want_occ = static_cast<int>(op.int_or("occurrence", -1));
+            int seen_occ = 0;
             if (mc < 0 || static_cast<size_t>(mc) >= sheet.fields.size()) continue;
             for (auto& r : sheet.rows) {
                 if (static_cast<size_t>(mc) >= r.values.size() || r.values[static_cast<size_t>(mc)].to_string() != want) {
                     continue;
                 }
+                if (want_occ >= 0 && seen_occ++ != want_occ) continue;
                 apply_columns_to_row(sheet, r, op.get("columns"));
                 apply_column_ops_to_row(sheet, r, op.get("column_ops"));
+                if (want_occ >= 0) break;
             }
         } else if (type == "PATCH_GROUP_ROW_WHERE") {
             std::string group = op.str_or("group");
             int mc = resolve_column_val(sheet, op.get("match_column"), 0);
             std::string want = op.str_or("equals");
+            int want_occ = static_cast<int>(op.int_or("occurrence", -1));
+            int seen_occ = 0;
             if (group.empty() || mc < 0 || static_cast<size_t>(mc) >= sheet.fields.size()) continue;
             for (auto& r : sheet.rows) {
                 if (r.group != group || static_cast<size_t>(mc) >= r.values.size() ||
                     r.values[static_cast<size_t>(mc)].to_string() != want) {
                     continue;
                 }
+                if (want_occ >= 0 && seen_occ++ != want_occ) continue;
                 apply_columns_to_row(sheet, r, op.get("columns"));
                 apply_column_ops_to_row(sheet, r, op.get("column_ops"));
+                if (want_occ >= 0) break;
+            }
+        } else if (type == "APPEND_GROUP_ROWS") {
+            // Batched append into a grouped sheet (O(N) single vector insert + single renumber):
+            // { "op": "APPEND_GROUP_ROWS", "sheet": 1, "group": "Shop_A", "create_if_missing"?: true,
+            //   "clone_from_group"?: "...", "clone_group_index"?: 0, "rows": [ { "0": ..., ... }, ... ] }
+            std::string group = op.str_or("group");
+            const auto* rs = op.get("rows");
+            if (group.empty() || !rs || !rs->is_arr() || rs->arr_val.empty()) continue;
+            const bool create_if_missing = op.bool_or("create_if_missing", true);
+            const TableRow* proto_ptr = nullptr;
+            TableRow proto_copy;
+            if (op.get("clone_group_index") != nullptr || !op.str_or("clone_from_group").empty()) {
+                std::string src_group = op.str_or("clone_from_group", group);
+                int ci_src = static_cast<int>(op.int_or("clone_group_index", 0));
+                for (const auto& r : sheet.rows) {
+                    if (r.group == src_group && r.sub == ci_src) {
+                        proto_copy = r;
+                        proto_ptr = &proto_copy;
+                        break;
+                    }
+                }
+            }
+            size_t valid_count = 0;
+            for (const auto& rj : rs->arr_val) {
+                if (rj.is_obj()) ++valid_count;
+            }
+            if (valid_count == 0) continue;
+            if (TableRow* base = sheet.append_group_rows(group, proto_ptr, valid_count, create_if_missing)) {
+                size_t idx = 0;
+                for (const auto& rj : rs->arr_val) {
+                    if (!rj.is_obj()) continue;
+                    apply_columns_to_row(sheet, base[idx], &rj);
+                    ++idx;
+                }
             }
         } else if (type == "INSERT_GROUP_ROW" || type == "UPSERT_GROUP_ROW") {
             // Grouped sheets (HubDispos, Shop, Learnsets, ...):

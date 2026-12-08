@@ -2704,6 +2704,172 @@ static void test_bulk_target_and_sarc_conflict_warnings() {
     CHECK(saw_dup_warn);
 }
 
+static void test_sarc_bnsh_alignment_and_batch_group_ops() {
+    // 1. SARC patching must keep BNSH and FFNT members 4 KiB aligned even when preceding members resize.
+    std::vector<uint8_t> dummy_lyt(123, 0x41);
+    std::vector<uint8_t> dummy_bnsh = {'B','N','S','H',0,0,0,0, 1,2,3,4, 5,6,0x0C,0};
+    std::vector<uint8_t> dummy_ffnt = {'F','F','N','T', 0x10,0x20,0x30,0x40};
+    std::vector<uint8_t> resized_lyt(555, 0x42);
+
+    auto make_arc = [&](const std::vector<std::pair<std::string, std::vector<uint8_t>>>& files) {
+        struct Rec { std::string name; std::vector<uint8_t> data; uint32_t h, attr, b, e; };
+        const uint32_t key = 0x65;
+        std::vector<Rec> recs;
+        for (const auto& [nm, dt] : files) {
+            uint32_t h = 0;
+            for (unsigned char c : nm) h = h * key + c;
+            recs.push_back({nm, dt, h, 0, 0, 0});
+        }
+        std::stable_sort(recs.begin(), recs.end(), [](const Rec& a, const Rec& b) { return a.h < b.h; });
+        std::vector<uint8_t> sfnt;
+        for (auto& r : recs) {
+            r.attr = (1u << 24) | static_cast<uint32_t>(sfnt.size() / 4u);
+            sfnt.insert(sfnt.end(), r.name.begin(), r.name.end());
+            sfnt.push_back(0);
+            while (sfnt.size() & 3u) sfnt.push_back(0);
+        }
+        uint32_t data_off = 0x1000;
+        std::vector<uint8_t> blob;
+        for (auto& r : recs) {
+            while (blob.size() & 0xFFFu) blob.push_back(0);
+            r.b = static_cast<uint32_t>(blob.size());
+            blob.insert(blob.end(), r.data.begin(), r.data.end());
+            r.e = static_cast<uint32_t>(blob.size());
+        }
+        std::vector<uint8_t> arc;
+        auto pu16 = [&](uint16_t v) { arc.push_back(v & 0xFF); arc.push_back((v >> 8) & 0xFF); };
+        auto pu32 = [&](uint32_t v) { for (int i = 0; i < 4; ++i) arc.push_back((v >> (i * 8)) & 0xFF); };
+        uint32_t fsz = data_off + static_cast<uint32_t>(blob.size());
+        arc.insert(arc.end(), {'S','A','R','C'}); pu16(0x14); pu16(0xFEFF); pu32(fsz); pu32(data_off); pu16(0x0100); pu16(0);
+        arc.insert(arc.end(), {'S','F','A','T'}); pu16(0x0C); pu16(static_cast<uint16_t>(recs.size())); pu32(key);
+        for (const auto& r : recs) { pu32(r.h); pu32(r.attr); pu32(r.b); pu32(r.e); }
+        arc.insert(arc.end(), {'S','F','N','T'}); pu16(0x08); pu16(0);
+        arc.insert(arc.end(), sfnt.begin(), sfnt.end());
+        arc.resize(data_off, 0);
+        arc.insert(arc.end(), blob.begin(), blob.end());
+        return arc;
+    };
+
+    std::vector<uint8_t> base_arc = make_arc({
+        {"blyt/A.bflyt", dummy_lyt},
+        {"bgsh/__ArchiveShader.bnsh", dummy_bnsh},
+        {"font/Main.bffnt", dummy_ffnt},
+    });
+    std::vector<uint8_t> out_arc;
+    std::string err;
+    CHECK(patch_sarc_files(base_arc, {{"blyt/A.bflyt", resized_lyt}, {"blyt/B.bflyt", {1,2,3,4,5}}}, out_arc, &err));
+    auto u16 = [&](size_t o) { return static_cast<uint16_t>(out_arc[o] | (out_arc[o+1] << 8)); };
+    auto u32 = [&](size_t o) {
+        return static_cast<uint32_t>(out_arc[o] | (out_arc[o+1] << 8) | (out_arc[o+2] << 16) | (out_arc[o+3] << 24));
+    };
+    uint32_t data_off = u32(0x0C);
+    uint16_t cnt = u16(0x14 + 6);
+    CHECK(cnt == 4);
+    size_t sfnt_off = 0x14 + 0x0C + cnt * 0x10;
+    bool checked_bnsh = false, checked_ffnt = false;
+    for (uint16_t i = 0; i < cnt; ++i) {
+        size_t no = 0x14 + 0x0C + i * 0x10;
+        uint32_t attr = u32(no + 4), b = u32(no + 8), e = u32(no + 12);
+        const char* nm = reinterpret_cast<const char*>(out_arc.data() + sfnt_off + 8 + (attr & 0xFFFFFFu) * 4u);
+        std::vector<uint8_t> payload(out_arc.begin() + data_off + b, out_arc.begin() + data_off + e);
+        if (std::string(nm) == "bgsh/__ArchiveShader.bnsh") {
+            CHECK(((data_off + b) & 0xFFFu) == 0);
+            CHECK(payload == dummy_bnsh);
+            checked_bnsh = true;
+        } else if (std::string(nm) == "font/Main.bffnt") {
+            CHECK(((data_off + b) & 0xFFFu) == 0);
+            CHECK(payload == dummy_ffnt);
+            checked_ffnt = true;
+        }
+    }
+    CHECK(checked_bnsh && checked_ffnt);
+
+    // 2. PATCH_GROUP_ROW_WHERE "occurrence" filter + batched APPEND_GROUP_ROWS
+    GameTable shop;
+    shop.name = "Shop";
+    shop.version = (2ULL << 32) | 0x20251201ULL;
+    shop.grouped = true;
+    shop.row_size = 48;
+    shop.fields = {
+        {"Item", "string", 8, 32},
+        {"Stock", "s32", 4, 40},
+        {"Flag", "s32", 4, 44},
+    };
+    TableGroup sg0;
+    sg0.key = "Shop_A";
+    sg0.index = 0;
+    sg0.count = 2;
+    shop.groups.push_back(sg0);
+    auto mk_shop_row = [&](int idx, int sub, const std::string& item, int stock, int flag) {
+        TableRow r;
+        r.key = "Shop_A"; r.group = "Shop_A"; r.index = idx; r.sub = sub;
+        r.values = {TableValue::make_string(item), TableValue::make_int(stock), TableValue::make_int(flag)};
+        return r;
+    };
+    // Duplicate item IID_Seal in Shop_A (occurrence 0 = tier 1, occurrence 1 = tier 2)
+    shop.rows = {mk_shop_row(0, 0, "IID_Seal", 3, 1), mk_shop_row(1, 1, "IID_Seal", 5, 2)};
+    shop.renumber_group(0);
+    std::vector<uint8_t> shop_bytes = GameTable::write_sheets({shop});
+
+    std::map<std::string, std::string> files;
+    files["/ov/GameData/Classes/batch_mod.json"] = R"({
+      "id": "batch_mod",
+      "table_patches": {
+        "/GameData/ShopTest.bin": [
+          { "op": "PATCH_GROUP_ROW_WHERE", "sheet": 0, "group": "Shop_A",
+            "match_column": "Item", "equals": "IID_Seal", "occurrence": 0,
+            "columns": { "Stock": 99 } },
+          { "op": "APPEND_GROUP_ROWS", "sheet": 0, "group": "Shop_A",
+            "clone_group_index": 0,
+            "rows": [
+              { "Item": "IID_New1", "Stock": 10 },
+              { "Item": "IID_New2", "Stock": 20, "Flag": 7 }
+            ] },
+          { "op": "APPEND_GROUP_ROWS", "sheet": 0, "group": "Shop_New",
+            "rows": [
+              { "Item": "IID_Fresh", "Stock": 1, "Flag": 3 }
+            ] }
+        ]
+      }
+    })";
+    HostFs fs;
+    fs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+        auto it = files.find(p);
+        if (it == files.end()) return false;
+        out.assign(it->second.begin(), it->second.end());
+        return true;
+    };
+    fs.list_dir = [&](const std::string& d, std::vector<HostDirEntry>& out) {
+        if (d == "/ov/GameData/Classes") { out.push_back({"batch_mod.json", false}); return true; }
+        return false;
+    };
+
+    VfsOverlayPlan plan;
+    CHECK(plan_vfs_overlays({"/ov"}, fs, plan, &err));
+    CHECK(plan.targets("/GameData/ShopTest.bin"));
+    std::vector<uint8_t> synth;
+    CHECK(synthesize_vfs_file(plan, "/GameData/ShopTest.bin",
+                              [&](const std::string& p, std::vector<uint8_t>& b) {
+                                  if (p != "/GameData/ShopTest.bin") return false;
+                                  b = shop_bytes; return true;
+                              },
+                              synth, &err));
+    std::vector<GameTable> res;
+    CHECK(GameTable::read_sheets(synth, res, true, &err));
+    CHECK(res.size() == 1 && res[0].groups.size() == 2 && res[0].rows.size() == 5);
+    if (res.size() == 1 && res[0].rows.size() == 5) {
+        // Occurrence 0 patched to Stock=99; occurrence 1 untouched at Stock=5!
+        CHECK(res[0].rows[0].values[0].str_val == "IID_Seal" && res[0].rows[0].values[1].int_val == 99);
+        CHECK(res[0].rows[1].values[0].str_val == "IID_Seal" && res[0].rows[1].values[1].int_val == 5);
+        // Batched APPEND_GROUP_ROWS cloned Flag=1 from group row 0 for IID_New1 and overrode Flag=7 for IID_New2
+        CHECK(res[0].rows[2].values[0].str_val == "IID_New1" && res[0].rows[2].values[1].int_val == 10 && res[0].rows[2].values[2].int_val == 1);
+        CHECK(res[0].rows[3].values[0].str_val == "IID_New2" && res[0].rows[3].values[1].int_val == 20 && res[0].rows[3].values[2].int_val == 7);
+        // New group Shop_New created cleanly
+        CHECK(res[0].groups[1].key == "Shop_New" && res[0].groups[1].count == 1);
+        CHECK(res[0].rows[4].group == "Shop_New" && res[0].rows[4].values[0].str_val == "IID_Fresh" && res[0].rows[4].values[2].int_val == 3);
+    }
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -2736,6 +2902,7 @@ int main() {
     test_npdm_patcher_cpp();
     test_sarc_file_patches();
     test_bulk_target_and_sarc_conflict_warnings();
+    test_sarc_bnsh_alignment_and_batch_group_ops();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

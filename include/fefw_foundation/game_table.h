@@ -165,6 +165,12 @@ public:
     // Returns nullptr when the group does not exist unless `create_if_missing` is true.
     TableRow* insert_group_row(const std::string& group_key, const TableRow* proto, bool create_if_missing = false);
 
+    // Batched variant of insert_group_row: appends `count` rows at the end of `group_key` in a single
+    // contiguous vector insertion with one renumber pass (O(N) instead of O(N*M)).
+    // Returns pointer to the first inserted row, or nullptr on failure / count == 0.
+    TableRow* append_group_rows(const std::string& group_key, const TableRow* proto, size_t count,
+                                bool create_if_missing = false);
+
     // Deletes a keyed row (and any immediately following keyless continuation rows belonging to it) in an inline sheet.
     // WARNING: Never use on positional-index tables whose row indices are referenced externally.
     bool delete_row_by_key(const std::string& key);

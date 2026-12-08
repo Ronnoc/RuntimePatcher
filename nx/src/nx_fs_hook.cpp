@@ -236,8 +236,8 @@ volatile int g_overlay_lock = 0;
 std::vector<std::string>* g_rejected_mounts = nullptr;
 
 // One built file, shared by every open handle on it; retained in a bounded LRU cache when refs == 0.
-constexpr size_t kSynthCacheMaxBytes = 16 * 1024 * 1024;      // 16 MiB idle cache budget
-constexpr size_t kSynthCacheMaxFileBytes = 8 * 1024 * 1024;   // do not cache single files > 8 MiB after close
+constexpr size_t kSynthCacheMaxBytes = 32 * 1024 * 1024;      // 32 MiB idle cache budget
+constexpr size_t kSynthCacheMaxFileBytes = 16 * 1024 * 1024;  // cache single files up to 16 MiB (e.g. ~12.6 MiB recompressed Common.arc.zst)
 
 struct SynthFile {
     std::string vpath;
