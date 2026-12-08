@@ -9,6 +9,29 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+## [0.6.1]
+
+### Generic SARC patching & table operations
+- Added `sarc_patches` manifest support (`patch_sarc_files`) to replace or insert arbitrary members inside SARC /
+  `.arc.zst` archives in memory, rebuilding SFAT/SFNT while preserving untouched siblings via zero-copy views and
+  maintaining 4 KiB (`0x1000`) alignment for `BNTX`, `BNSH`, and `FFNT` members; `build_emulator_mod.py` stages
+  referenced `sarc_patches` resources (including `.bflyt` and `.bflan`).
+- Added optional `base_size` and `base_crc32` guards (`SarcFilePatch`, `crc32_ieee`) to `sarc_patches`, emitting
+  `[WARN]` diagnostics when multiple mods overwrite the same member or when an incoming base member has already been
+  modified.
+- Added the batched `APPEND_GROUP_ROWS` table patch operation (`GameTable::append_group_rows`, single O(N) insert and
+  renumber) and optional `occurrence` filtering on `PATCH_ROW_WHERE` and `PATCH_GROUP_ROW_WHERE`.
+
+### Runtime compatibility, caching & docs
+- Raised the Switch/NX synthesized-file idle LRU cache limits from 16 MiB total / 8 MiB per file to 32 MiB total /
+  16 MiB per file so larger recompressed archives stay cached across opens.
+- Reduced PC VFS overlay log noise (`nxmod_runtime_patcher.cpp`) by summarizing bulk alias/delta edits
+  (`VfsOverlayPlan::is_bulk_target`), logging per-file structural edits at DEBUG, listing applied mods on one line,
+  and routing `[WARN]` / `[ERROR]` prefixes from synthesis notes and `api->log` to the corresponding host log level.
+- Added [`docs/PLUGIN_ABI.md`](docs/PLUGIN_ABI.md) documenting `FefwApi` (`v3`) and PC `FefwHostGameConfig` (`v1`)
+  append-only ABI compatibility guarantees, version history, and minimal plugin examples, along with release-note
+  guidance for PC `.sites` updates.
+
 ## [0.6.0]
 
 ### Decoupled hybrid dynamic hooks & clean-room NPDM patcher
