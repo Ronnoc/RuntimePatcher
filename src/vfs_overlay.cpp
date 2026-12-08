@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cerrno>
 #include <cstdlib>
 #include <cstring>
 #ifndef FEFW_FOUNDATION_NO_STD_FILESYSTEM
@@ -1713,17 +1712,33 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
                                 patch.base_crc32 = static_cast<uint32_t>(bc->int_val);
                             } else if (bc->is_str()) {
                                 const std::string& s = bc->str_val;
-                                const char* p = s.c_str();
                                 bool ok_hex = false;
-                                if (s.size() >= 3 && p[0] == '0' && (p[1] == 'x' || p[1] == 'X') &&
-                                    std::isxdigit(static_cast<unsigned char>(p[2]))) {
-                                    errno = 0;
-                                    char* endp = nullptr;
-                                    unsigned long long v = std::strtoull(p + 2, &endp, 16);
-                                    if (errno == 0 && endp != (p + 2) && *endp == '\0' && v <= 0xFFFFFFFFull) {
+                                // Freestanding hex parser: avoid strtoull/isxdigit/errno (not exported on Switch).
+                                if (s.size() >= 3 && s[0] == '0' && (s[1] == 'x' || s[1] == 'X')) {
+                                    uint64_t v = 0;
+                                    ok_hex = true;
+                                    for (size_t k = 2; k < s.size(); ++k) {
+                                        unsigned char ch = static_cast<unsigned char>(s[k]);
+                                        uint64_t digit = 0;
+                                        if (ch >= '0' && ch <= '9') {
+                                            digit = static_cast<uint64_t>(ch - '0');
+                                        } else if (ch >= 'a' && ch <= 'f') {
+                                            digit = static_cast<uint64_t>(ch - 'a' + 10);
+                                        } else if (ch >= 'A' && ch <= 'F') {
+                                            digit = static_cast<uint64_t>(ch - 'A' + 10);
+                                        } else {
+                                            ok_hex = false;
+                                            break;
+                                        }
+                                        v = (v << 4) | digit;
+                                        if (v > 0xFFFFFFFFull) {
+                                            ok_hex = false;
+                                            break;
+                                        }
+                                    }
+                                    if (ok_hex) {
                                         patch.has_base_crc32 = true;
                                         patch.base_crc32 = static_cast<uint32_t>(v);
-                                        ok_hex = true;
                                     }
                                 }
                                 if (!ok_hex) {
