@@ -8,6 +8,9 @@ All notable changes to this project are documented here. Versions follow [Semant
 > built against earlier `0.3.x+` releases (see [`docs/PLUGIN_ABI.md`](docs/PLUGIN_ABI.md)).
 
 ## [Unreleased]
+
+## [0.6.2]
+
 - Added optional per-row `_row_key` support on `APPEND_GROUP_ROWS` and `SET_GROUP_ROWS` (and `row_key` on `INSERT_GROUP_ROW` / `UPSERT_GROUP_ROW`) so grouped table rows with distinct record-header keys preserve their exact keys during synthesis.
 
 ## [0.6.1]
