@@ -418,7 +418,8 @@ SynthFile* acquire_synth(const std::string& mount, const std::string& vpath) {
         nf->vpath = vpath;
         std::string err;
         std::vector<std::string> notes;
-        if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, nf->data, &err, &notes)) {
+        const size_t skill_limit = (vpath == "/GameData/Skill.bin") ? fefw_nx::probed_skill_row_limit() : 0u;
+        if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, nf->data, &err, &notes, skill_limit)) {
             f = nf;
             (*g_live)[vpath] = f;
             g_live_bytes += f->data.size();

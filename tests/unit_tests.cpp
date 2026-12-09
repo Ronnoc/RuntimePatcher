@@ -1089,6 +1089,49 @@ static void test_skill_row_range_notes() {
         CHECK(notes[1] == "  Skill.bin [+2] rows [2..3] <- mod_a");
         CHECK(notes[2] == "  Skill.bin [+1] rows [4..4] <- mod_b");
     }
+
+    // Regression: >4096 rows respect active skill_row_limit (no false [WARN] when widened or unprobed).
+    GameTable big = make_table();
+    big.rows.reserve(4096);
+    while (big.rows.size() < 4096) {
+        TableRow r = big.rows[0];
+        r.index = static_cast<int>(big.rows.size());
+        r.key = "UID_" + std::to_string(big.rows.size());
+        r.values[0] = TableValue::make_string(r.key);
+        big.rows.push_back(std::move(r));
+    }
+    std::vector<uint8_t> big_skill = GameTable::write_sheets({big});
+    auto read_big = [&](const std::string& vp, std::vector<uint8_t>& out) {
+        if (vp == "/GameData/Skill.bin") { out = big_skill; return true; }
+        return false;
+    };
+
+    // 1) Unprobed (limit=0): informational note only, no [WARN].
+    notes.clear();
+    CHECK(synthesize_vfs_file(plan, "/GameData/Skill.bin", read_big, synth, &err, &notes, 0));
+    CHECK(notes.size() == 4);
+    if (notes.size() == 4) {
+        CHECK(notes[3].find("[WARN]") == std::string::npos);
+        CHECK(notes[3].find("exceed vanilla 12-bit limit (4096)") != std::string::npos);
+    }
+
+    // 2) Active 15-bit widened limit (32768): informational confirmation, no [WARN].
+    notes.clear();
+    CHECK(synthesize_vfs_file(plan, "/GameData/Skill.bin", read_big, synth, &err, &notes, 32768));
+    CHECK(notes.size() == 4);
+    if (notes.size() == 4) {
+        CHECK(notes[3].find("[WARN]") == std::string::npos);
+        CHECK(notes[3].find("within active widened skill-index limit (32768)") != std::string::npos);
+    }
+
+    // 3) Confirmed 12-bit limit (4096): real [WARN] emitted.
+    notes.clear();
+    CHECK(synthesize_vfs_file(plan, "/GameData/Skill.bin", read_big, synth, &err, &notes, 4096));
+    CHECK(notes.size() == 4);
+    if (notes.size() == 4) {
+        CHECK(notes[3].find("[WARN]") == 0);
+        CHECK(notes[3].find("exceed active skill-index limit (4096)") != std::string::npos);
+    }
 }
 
 static void test_table_ignores_bogus_sheet_root_in_data_row() {

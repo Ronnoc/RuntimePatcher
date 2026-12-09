@@ -103,11 +103,14 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
 
 // Builds the patched bytes of one planned file. Returns false if `vpath` is not a target or its base is missing.
 // When `notes` is non-null, appends human-readable diagnostic lines (e.g. per-mod Skill.bin row ranges).
+// `skill_row_limit` is the active runtime Skill.bin row ceiling when already probed (e.g. 4096 for 12-bit,
+// 32768 for 15-bit), or 0 when not yet probed at synthesis time.
 bool synthesize_vfs_file(const VfsOverlayPlan& plan,
                          const std::string& vpath,
                          const ReadVirtualFileFn& read_base_file,
                          std::vector<uint8_t>& out,
                          std::string* err = nullptr,
-                         std::vector<std::string>* notes = nullptr);
+                         std::vector<std::string>* notes = nullptr,
+                         size_t skill_row_limit = 0);
 
 }  // namespace fefw_foundation

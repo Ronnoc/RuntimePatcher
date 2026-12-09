@@ -11,6 +11,10 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 <!-- release: minor -->
 
+- Added optional `skill_row_limit` parameter to `synthesize_vfs_file` (`vfs_overlay.h`/`vfs_overlay.cpp`) and
+  plumbed the plugin-probed skill-index mask (`"fefw.skill_mask_logged"`) on PC and Switch hosts: `Skill.bin`
+  syntheses exceeding 4,096 rows no longer emit a false `[WARN]` when a widened (e.g. 15-bit) skill-index patch
+  is active or before plugins have probed the binary, while still warning when rows exceed a confirmed active limit.
 - Added optional `static_fallback_plugins` allowlist to hooks/game profiles (`tools/game_profile.py`,
   `tools/build_emulator_mod.py`, `nx/src/nx_game_hooks.cpp`): in Switch `--hook-mode hybrid`, when `exefs/main.npdm`
   is unpatched and `dynpatch` is unavailable, plugins explicitly allowlisted in the profile (whose hooks are compiled

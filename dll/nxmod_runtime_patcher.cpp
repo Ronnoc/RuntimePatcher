@@ -47,6 +47,7 @@ std::vector<std::string> g_overlays;  // <mod_folder>/romfs in load order (last 
 std::deque<std::string> g_targets;    // stable storage: the user pointer of an edit is its virtual path
 std::atomic<size_t> g_structural_patched_count{0};
 std::atomic<size_t> g_bulk_patched_count{0};
+std::atomic<size_t> g_last_skill_rows{0};
 
 int classify_log_level(const char* text) {
     if (!text) return 2;
@@ -128,6 +129,8 @@ bool host_list(const std::string& dir, std::vector<fefw_foundation::HostDirEntry
 }
 #endif
 
+size_t probed_skill_row_limit();
+
 void on_edit(const NxModFile* file, void* user) {
     const std::string& vpath = *static_cast<const std::string*>(user);
     auto read_base = [&](const std::string& vp, std::vector<uint8_t>& out) {
@@ -145,7 +148,8 @@ void on_edit(const NxModFile* file, void* user) {
     std::vector<uint8_t> out;
     std::string err;
     std::vector<std::string> notes;
-    if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, out, &err, &notes)) {
+    const size_t skill_limit = (vpath == "/GameData/Skill.bin") ? probed_skill_row_limit() : 0u;
+    if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, out, &err, &notes, skill_limit)) {
         file->replace(file, out.data(), out.size());
         if (g_plan->is_bulk_target(vpath)) {
             g_bulk_patched_count.fetch_add(1, std::memory_order_relaxed);
@@ -157,6 +161,13 @@ void on_edit(const NxModFile* file, void* user) {
                  out.size());
         }
         for (const auto& line : notes) {
+            if (vpath == "/GameData/Skill.bin" && line.rfind("Skill.bin rows:", 0) == 0) {
+                const size_t pos = line.find("total=");
+                if (pos != std::string::npos) {
+                    const size_t total = static_cast<size_t>(std::strtoull(line.c_str() + pos + 6, nullptr, 10));
+                    if (total > 0) g_last_skill_rows.store(total, std::memory_order_release);
+                }
+            }
             logf(classify_log_level(line.c_str()), "%s", line.c_str());
         }
     } else {
@@ -180,6 +191,14 @@ uint64_t g_slot_config_is_fixed_pos = 0;
 FefwApi g_fefw_api{};
 fefw_foundation::MenuHost g_menu_host;
 fefw_foundation::ServiceRegistry g_services;
+
+size_t probed_skill_row_limit() {
+    const auto* mask = static_cast<const uint32_t*>(g_services.get_service("fefw.skill_mask_logged"));
+    if (mask && *mask >= 0xFFFu && *mask <= 0xFFFFu) {
+        return static_cast<size_t>(*mask) + 1u;
+    }
+    return 0;
+}
 fefw_foundation::ReadyRegistry g_ready;
 fefw_foundation::BlobStore g_blobs;
 std::string g_mods_dir;
@@ -922,7 +941,23 @@ void* api_menu_add_config_header(void* menu, const FefwMenuEntry* entry) {
 void* api_menu_open_submenu(void* item) { return g_menu_host.open_submenu(item); }
 void api_menu_refresh(void* item) { g_menu_host.refresh(item); }
 int api_menu_set_step(void* item, FefwMenuStepFn fn) { return fefw_foundation::MenuHost::set_step(item, fn); }
-int api_register_service(const char* name, void* ptr) { return g_services.register_service(name, ptr); }
+int api_register_service(const char* name, void* ptr) {
+    const int ok = g_services.register_service(name, ptr);
+    if (ok && name && std::strcmp(name, "fefw.skill_mask_logged") == 0 && ptr) {
+        const size_t rows = g_last_skill_rows.load(std::memory_order_acquire);
+        const uint32_t mask = *static_cast<const uint32_t*>(ptr);
+        if (rows > 4096u && mask >= 0xFFFu && mask <= 0xFFFFu) {
+            const size_t limit = static_cast<size_t>(mask) + 1u;
+            if (rows > limit) {
+                logf(1, "[WARN] Skill.bin rows (%zu) exceed active skill-index limit (%zu); widened skill-index patch required",
+                     rows, limit);
+            } else {
+                logf(2, "Skill.bin rows (%zu) verified within active widened skill-index limit (%zu)", rows, limit);
+            }
+        }
+    }
+    return ok;
+}
 void* api_get_service(const char* name) { return g_services.get_service(name); }
 
 // ---- settings: <mods>/fefw_settings.ini via shared SettingsStore ----------------------------------------------------

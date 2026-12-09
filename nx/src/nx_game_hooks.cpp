@@ -626,6 +626,14 @@ void fefw_nx::note_game_file(const char* vpath) {
     log("game language: %s", g_language);
 }
 
+size_t fefw_nx::probed_skill_row_limit() {
+    const auto* mask = static_cast<const uint32_t*>(g_services.get_service("fefw.skill_mask_logged"));
+    if (mask && *mask >= 0xFFFu && *mask <= 0xFFFFu) {
+        return static_cast<size_t>(*mask) + 1u;
+    }
+    return 0;
+}
+
 void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginListFn list_dir) {
     uintptr_t mb = main_base();
 #if FEFW_HAS_STATIC_HOOKS

@@ -1956,7 +1956,8 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
                          const ReadVirtualFileFn& read_base_file,
                          std::vector<uint8_t>& out,
                          std::string* err,
-                         std::vector<std::string>* notes) {
+                         std::vector<std::string>* notes,
+                         size_t skill_row_limit) {
     out.clear();
     if (!plan.impl || !plan.targets(vpath)) return false;
     const auto& I = *plan.impl;
@@ -2133,8 +2134,19 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
                              "] <- " + r.mod_id);
         }
         if (skill_total_rows > 4096) {
-            notes->push_back("[WARN] Skill.bin rows (" + std::to_string(skill_total_rows) +
-                             ") exceed 12-bit limit (4096); widened skill-index patch required");
+            if (skill_row_limit > 0 && skill_total_rows <= skill_row_limit) {
+                notes->push_back("Skill.bin rows (" + std::to_string(skill_total_rows) +
+                                 ") within active widened skill-index limit (" +
+                                 std::to_string(skill_row_limit) + ")");
+            } else if (skill_row_limit > 0) {
+                notes->push_back("[WARN] Skill.bin rows (" + std::to_string(skill_total_rows) +
+                                 ") exceed active skill-index limit (" +
+                                 std::to_string(skill_row_limit) + "); widened skill-index patch required");
+            } else {
+                notes->push_back("Skill.bin rows (" + std::to_string(skill_total_rows) +
+                                 ") exceed vanilla 12-bit limit (4096); widened skill-index patch required "
+                                 "(live width verified after plugins attach)");
+            }
         }
     }
 

@@ -63,6 +63,8 @@ using PluginListFn = bool (*)(const char* dir, void (*on_file)(void* ctx, const 
 void load_plugins(const char* mount, PluginReadFn read_file, PluginListFn list_dir);
 // Records the game's text language from a RomFS path like "/Msg/USen/Job.msbt.zst" (no-op for other paths).
 void note_game_file(const char* vpath);
+// Returns the live probed Skill.bin row ceiling reported by plugins (0 if not yet probed).
+size_t probed_skill_row_limit();
 
 // Read-only VFS helpers for plugins (nx_fs_hook.cpp): read/list under the active RomFS mount via real nn::fs.
 int vfs_list_dir(const char* vdir, FefwVfsDirFn cb, void* user);
