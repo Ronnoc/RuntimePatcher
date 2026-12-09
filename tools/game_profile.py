@@ -43,11 +43,20 @@ def load_hooks(path):
     bad = [n for n in names if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", n)]
     if bad:
         raise SystemExit(f"[!] {path}: mid hook names must be identifiers: {bad}")
-    return {
+    raw_fb = h.get("static_fallback_plugins", [])
+    if not isinstance(raw_fb, list) or not all(isinstance(x, str) for x in raw_fb):
+        raise SystemExit(f"[!] {path}: static_fallback_plugins must be a list of plugin basenames")
+    bad_fb = [x for x in raw_fb if not re.fullmatch(r"[A-Za-z0-9_.-]+", x) or ".." in x]
+    if bad_fb:
+        raise SystemExit(f"[!] {path}: invalid static_fallback_plugins entries: {bad_fb}")
+    out = {
         "title_id": h.get("title_id"),
         "mid_hooks": [[e["name"], _hex(e["va"]), _hex(e["insn"])] for e in h.get("mid_hooks", [])],
         "game": {k: _hex(v) for k, v in h.get("game", {}).items()},
     }
+    if raw_fb:
+        out["static_fallback_plugins"] = list(dict.fromkeys(raw_fb))
+    return out
 
 
 def all_exports(exefs):
@@ -72,7 +81,7 @@ def from_exefs(exefs, hooks, sdk_symbols):
     missing = [n for n in sdk_symbols if n not in found]
     if missing:
         raise SystemExit(f"[!] sdk does not export: {missing}")
-    return {
+    prof = {
         "schema": SCHEMA,
         "main": main,
         "sdk": {"mod0": struct.unpack_from("<I", img, 4)[0], "syms": {n: found[n] for n in sdk_symbols}},
@@ -81,6 +90,9 @@ def from_exefs(exefs, hooks, sdk_symbols):
         "game": hooks["game"],
         "exports": {},
     }
+    if hooks.get("static_fallback_plugins"):
+        prof["static_fallback_plugins"] = list(hooks["static_fallback_plugins"])
+    return prof
 
 
 def encode(profile):

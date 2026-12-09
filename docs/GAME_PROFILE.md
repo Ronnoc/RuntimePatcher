@@ -64,6 +64,11 @@ or `"0x..."` strings; keys starting with `_` and `note` fields are ignored.
     overrides the fixed-position vtable query to return `0` on config-tab rows and headers so cloned headers and
     scrolled rows reposition cleanly.
     Profiles without these keys build normally and the corresponding APIs simply return `0` / `NULL`.
+- `static_fallback_plugins` (optional list of plugin basenames, e.g. `["my_qol"]`): in Switch `--hook-mode hybrid`,
+  when `exefs/main.npdm` is unpatched and `dynpatch` is unavailable, only plugins listed here are loaded via `nn::ro`
+  (using sites pre-compiled into `mid_hooks` within the 144-slot static IPS cave), while all other `.nro` code
+  plugins are skipped cleanly. Omitting this key preserves the default behavior of skipping all `.nro` plugins when
+  `dynpatch` is unavailable.
 - `game`: becomes `FEFW_GAME_<NAME>` macros in `build/nx/gen/fefw_game_offsets.h`, used by `nx/src/nx_game_hooks.cpp`.
 
 Everything else (main's build id, `.text` extent, `MOD0` offset, `.bss` tail boot-slot address, PLT/GOT slots of

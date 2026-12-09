@@ -191,3 +191,9 @@ automatically probes lifted `inline` → `midhook` → `entryhook` tables at tha
    so redistributed DLLs do not crash with `0xC000001D` on older CPUs.
 5. **Declare `"requires_runtime": ">=0.6.0"`** in your mod manifest if your mod relies on `v0.6.0` features, so
    players on older RuntimePatcher builds see a clear prompt in the log and Options > Mods tab.
+6. **Optional runtime status service (`FEFW_RUNTIME_STATUS_SERVICE_V1`, `"fefw.runtime_status.v1"`):** plugins may
+   call `api->get_service("fefw.runtime_status.v1")` to read `const FefwRuntimeStatusV1*` (verify
+   `version >= 1 && size >= sizeof(FefwRuntimeStatusV1)`). On Switch hybrid builds running without a patched
+   `exefs/main.npdm`, allowlisted `static_fallback_plugins` see `dynpatch_required == 1 && dynpatch_available == 0`
+   together with `skipped_plugin_count` and `runtime_alert`, enabling an in-menu reminder without any `FefwApi` ABI
+   bump; older hosts simply return `NULL`.

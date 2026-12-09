@@ -224,6 +224,22 @@ typedef struct FefwApi {
 
 #define FEFW_SETTINGS_NOT_READY (-2)
 
+// Read-only host runtime status service registered under FEFW_RUNTIME_STATUS_SERVICE_V1 via api->get_service().
+// Allows plugins to inspect whether dynamic code patching (e.g. KAC-patched main.npdm on Switch) is active and how
+// many sibling code plugins were skipped in static-fallback mode, without breaking FefwApi ABI.
+#define FEFW_RUNTIME_STATUS_SERVICE_V1 "fefw.runtime_status.v1"
+
+typedef struct FefwRuntimeStatusV1 {
+    uint32_t version;               // 1
+    uint32_t size;                  // sizeof(FefwRuntimeStatusV1)
+    uint8_t dynpatch_required;      // 1 on Switch hybrid/dynamic builds, 0 on PC / static-only builds
+    uint8_t dynpatch_available;     // 1 if dynpatch initialized (or not required), 0 if unpatched main.npdm
+    uint16_t skipped_plugin_count;  // .nro code plugins skipped because dynpatch was unavailable
+    uint16_t loaded_plugin_count;   // code plugins loaded so far (updated as each plugin initializes)
+    uint16_t static_mid_hook_count; // static IPS mid-hook sites compiled into the host
+    const char* runtime_alert;      // sticky host diagnostic string, or NULL when healthy
+} FefwRuntimeStatusV1;
+
 typedef int (*FefwPluginMainFn)(const FefwApi* api);
 
 #ifdef __cplusplus

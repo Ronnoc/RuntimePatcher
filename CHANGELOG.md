@@ -9,6 +9,16 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+<!-- release: minor -->
+
+- Added optional `static_fallback_plugins` allowlist to hooks/game profiles (`tools/game_profile.py`,
+  `tools/build_emulator_mod.py`, `nx/src/nx_game_hooks.cpp`): in Switch `--hook-mode hybrid`, when `exefs/main.npdm`
+  is unpatched and `dynpatch` is unavailable, plugins explicitly allowlisted in the profile (whose hooks are compiled
+  into static IPS slots) still load cleanly while all remaining dynamic `.nro` plugins are skipped without loading.
+- Added the read-only `FEFW_RUNTIME_STATUS_SERVICE_V1` (`"fefw.runtime_status.v1"`, `FefwRuntimeStatusV1`) service
+  exposed via `api->get_service()` on both Switch and PC hosts so plugins can detect static-fallback mode, read the
+  exact skipped plugin count, and display an in-menu reminder to patch `exefs/main.npdm`.
+
 ## [0.6.2]
 
 - Added optional per-row `_row_key` support on `APPEND_GROUP_ROWS` and `SET_GROUP_ROWS` (and `row_key` on `INSERT_GROUP_ROW` / `UPSERT_GROUP_ROW`) so grouped table rows with distinct record-header keys preserve their exact keys during synthesis.

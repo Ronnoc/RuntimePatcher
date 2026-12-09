@@ -2879,6 +2879,39 @@ static void test_sarc_bnsh_alignment_and_batch_group_ops() {
     }
 }
 
+static void test_runtime_status_service_abi() {
+    static_assert(sizeof(FefwRuntimeStatusV1) == 24, "FefwRuntimeStatusV1 ABI size");
+    static_assert(offsetof(FefwRuntimeStatusV1, version) == 0, "version offset");
+    static_assert(offsetof(FefwRuntimeStatusV1, size) == 4, "size offset");
+    static_assert(offsetof(FefwRuntimeStatusV1, dynpatch_required) == 8, "dynpatch_required offset");
+    static_assert(offsetof(FefwRuntimeStatusV1, dynpatch_available) == 9, "dynpatch_available offset");
+    static_assert(offsetof(FefwRuntimeStatusV1, skipped_plugin_count) == 10, "skipped_plugin_count offset");
+    static_assert(offsetof(FefwRuntimeStatusV1, loaded_plugin_count) == 12, "loaded_plugin_count offset");
+    static_assert(offsetof(FefwRuntimeStatusV1, static_mid_hook_count) == 14, "static_mid_hook_count offset");
+    static_assert(offsetof(FefwRuntimeStatusV1, runtime_alert) == 16, "runtime_alert offset");
+
+    FefwRuntimeStatusV1 st{};
+    st.version = 1u;
+    st.size = sizeof(FefwRuntimeStatusV1);
+    st.dynpatch_required = 1u;
+    st.dynpatch_available = 0u;
+    st.skipped_plugin_count = 7u;
+    st.loaded_plugin_count = 1u;
+    st.static_mid_hook_count = 74u;
+    st.runtime_alert = "patch main.npdm for code mods";
+
+    fefw_foundation::ServiceRegistry reg;
+    CHECK(reg.register_service(FEFW_RUNTIME_STATUS_SERVICE_V1, &st) == 1);
+    auto* got = static_cast<const FefwRuntimeStatusV1*>(reg.get_service(FEFW_RUNTIME_STATUS_SERVICE_V1));
+    CHECK(got == &st);
+    CHECK(got->version == 1u);
+    CHECK(got->size == sizeof(FefwRuntimeStatusV1));
+    CHECK(got->dynpatch_required == 1u && got->dynpatch_available == 0u);
+    CHECK(got->skipped_plugin_count == 7u && got->loaded_plugin_count == 1u);
+    CHECK(got->static_mid_hook_count == 74u);
+    CHECK(std::string(got->runtime_alert) == "patch main.npdm for code mods");
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -2912,6 +2945,7 @@ int main() {
     test_sarc_file_patches();
     test_bulk_target_and_sarc_conflict_warnings();
     test_sarc_bnsh_alignment_and_batch_group_ops();
+    test_runtime_status_service_abi();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

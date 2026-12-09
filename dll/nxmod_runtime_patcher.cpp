@@ -1114,6 +1114,14 @@ NXMOD_EXPORT const FefwApi* fefw_nxmod_host_attach(const NxModApi* nx_api, const
         g_host_initialized = true;
     }
 
+    static FefwRuntimeStatusV1 s_pc_runtime_status = {
+        1u, static_cast<uint32_t>(sizeof(FefwRuntimeStatusV1)), 0u, 1u, 0u, 0u, 0u, nullptr,
+    };
+    if (!g_services.get_service(FEFW_RUNTIME_STATUS_SERVICE_V1)) {
+        g_services.register_service(FEFW_RUNTIME_STATUS_SERVICE_V1, &s_pc_runtime_status);
+    }
+    ++s_pc_runtime_status.loaded_plugin_count;
+
     constexpr size_t kMinConfigTabHostSize =
         offsetof(FefwHostGameConfig, config_tab) + offsetof(FefwConfigTabConfig, config_header_build_pane);
     if (g_menu_host.is_ready() && game_cfg->size >= kMinConfigTabHostSize &&

@@ -694,9 +694,11 @@ def generate_headers():
         game_lines.append(f"#define FEFW_GAME_{k} 0x{v:x}ull")
     names = "".join(f'"{name}", ' for name, _va, _insn in PROFILE["mid_hooks"])
     sites = "".join(f'{{"{name}", 0x{va:x}ull, 0x{insn:x}u}}, ' for name, va, insn in PROFILE["mid_hooks"])
+    fb_plugins = "".join(f'"{name}", ' for name in PROFILE.get("static_fallback_plugins", []))
     game_lines.append(f"#define FEFW_MAX_MID_HOOKS {nro_bootstrap.MAX_MID_HOOKS}")
     game_lines.append(f'#define FEFW_MID_HOOK_NAMES {names}""')
     game_lines.append(f"#define FEFW_MID_HOOK_SITES {sites}")
+    game_lines.append(f"#define FEFW_STATIC_FALLBACK_PLUGINS {fb_plugins}nullptr")
     _write_text_if_changed(os.path.join(gdir, "fefw_game_offsets.h"), "\n".join(game_lines) + "\n")
 
 
@@ -803,12 +805,17 @@ def build_foundation(jobs: int):
         fefw_version.write_version_json(os.path.join(pkg, "version.json"), FOUNDATION_DIR, "switch", extra_meta)
         with open(os.path.join(pkg, "README.txt"), "w", encoding="utf-8") as f:
             if HOOK_MODE == "hybrid":
+                fb_note = (
+                    "Without exefs/main.npdm, data mods, Options > Mods, and allowlisted static-fallback plugins still work.\n"
+                    if PROFILE.get("static_fallback_plugins") else
+                    "Without exefs/main.npdm, data mods and Options > Mods still work.\n"
+                )
                 npdm_note = (
                     "exefs/main.npdm is already patched for dynamic plugin hooks.\n"
                     if src_npdm else
                     "To enable code plugins (.nro), drag your dumped vanilla main.npdm (or game exefs folder)\n"
                     "onto fefw_npdm_patcher.exe (or run `python npdm_patcher.py <vanilla main.npdm> exefs/main.npdm`)\n"
-                    "to generate exefs/main.npdm. Without exefs/main.npdm, data mods and Options > Mods still work.\n"
+                    "to generate exefs/main.npdm. " + fb_note
                 )
                 f.write(f"FEFW RuntimePatcher {VERSION} (NRO loader, hybrid dynamic hook mode)\n"
                         "exefs/<main build id>.ips redirects main's 8 nn::fs / nn::hid PLT entries and the core\n"

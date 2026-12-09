@@ -635,6 +635,29 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     ensure_config_tab_hooks();
 #endif
 
+    g_services.set_lock(&reg_lock, &reg_unlock);
+    g_ready.set_lock(&reg_lock, &reg_unlock);
+
+    static FefwRuntimeStatusV1 g_runtime_status = {};
+    g_runtime_status.version = 1u;
+    g_runtime_status.size = sizeof(FefwRuntimeStatusV1);
+#if FEFW_HAS_STATIC_HOOKS
+    g_runtime_status.static_mid_hook_count = static_cast<uint16_t>(kMidHookCount);
+#else
+    g_runtime_status.static_mid_hook_count = 0u;
+#endif
+#if FEFW_HAS_DYN_HOOKS
+    g_runtime_status.dynpatch_required = 1u;
+    g_runtime_status.dynpatch_available = 0u;
+#else
+    g_runtime_status.dynpatch_required = 0u;
+    g_runtime_status.dynpatch_available = 1u;
+#endif
+    g_runtime_status.skipped_plugin_count = 0u;
+    g_runtime_status.loaded_plugin_count = 0u;
+    g_runtime_status.runtime_alert = nullptr;
+    g_services.register_service(FEFW_RUNTIME_STATUS_SERVICE_V1, &g_runtime_status);
+
     char dir[96];
     snprintf(dir, sizeof(dir), "%s:/fefw/plugins", mount);
     static ListCtx list;  // large: keep off the (game) stack
@@ -645,14 +668,48 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     }
     sort_plugin_names(list);
 
+    bool static_fallback_only = false;
+#if defined(FEFW_STATIC_FALLBACK_PLUGINS) && FEFW_HAS_STATIC_HOOKS
+    static const char* const kStaticFallbackPlugins[] = {FEFW_STATIC_FALLBACK_PLUGINS};
+    auto is_static_fallback_plugin = [](const char* pname) -> bool {
+        if (!pname) return false;
+        for (size_t i = 0; kStaticFallbackPlugins[i] != nullptr; ++i) {
+            if (strcmp(kStaticFallbackPlugins[i], pname) == 0) return true;
+        }
+        return false;
+    };
+#else
+    auto is_static_fallback_plugin = [](const char*) -> bool { return false; };
+#endif
+
 #if FEFW_HAS_DYN_HOOKS
     if (!fefw_nx::dynpatch::init(mb, static_cast<size_t>(FEFW_MAIN_TEXT_SIZE))) {
-        log("dynpatch: unavailable (unpatched exefs/main.npdm); skipping %d code plugin(s) to avoid partial "
-            "initialization (run fefw_npdm_patcher on your vanilla main.npdm)",
-            list.count);
-        fefw_foundation::set_runtime_alert("patch main.npdm for code mods");
-        __atomic_store_n(&g_plugins_loaded, 1, __ATOMIC_RELEASE);
-        return;
+        static const char kAlert[] = "patch main.npdm for code mods";
+        fefw_foundation::set_runtime_alert(kAlert);
+        g_runtime_status.dynpatch_available = 0u;
+        g_runtime_status.runtime_alert = kAlert;
+
+        int allowed_count = 0;
+        for (int i = 0; i < list.count; ++i) {
+            if (is_static_fallback_plugin(list.names[i])) ++allowed_count;
+        }
+        int skipped_count = list.count - allowed_count;
+        g_runtime_status.skipped_plugin_count = static_cast<uint16_t>(skipped_count);
+
+        if (allowed_count == 0) {
+            log("dynpatch: unavailable (unpatched exefs/main.npdm); skipping %d code plugin(s) to avoid partial "
+                "initialization (run fefw_npdm_patcher on your vanilla main.npdm)",
+                list.count);
+            __atomic_store_n(&g_plugins_loaded, 1, __ATOMIC_RELEASE);
+            return;
+        }
+        log("dynpatch: unavailable (unpatched exefs/main.npdm); static-fallback mode active: loading %d allowlisted "
+            "plugin(s), skipping %d code plugin(s) (run fefw_npdm_patcher on your vanilla main.npdm)",
+            allowed_count, skipped_count);
+        static_fallback_only = true;
+    } else {
+        g_runtime_status.dynpatch_available = 1u;
+        g_runtime_status.runtime_alert = nullptr;
     }
 #if !FEFW_HAS_STATIC_HOOKS
     // Pure dynamic mode: arm the runtime menu hooks once dynpatch is ready.
@@ -681,8 +738,6 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     g_api.menu_set_step = &menu_set_step;
     g_api.register_menu_group_provider = &register_menu_group_provider;
     g_api.register_menu_group_provider_ordered = &register_menu_group_provider_ordered;
-    g_services.set_lock(&reg_lock, &reg_unlock);
-    g_ready.set_lock(&reg_lock, &reg_unlock);
     g_api.register_menu_subgroup_provider = &register_menu_subgroup_provider;
     g_api.register_service = &api_register_service;
     g_api.get_service = &api_get_service;
@@ -733,6 +788,10 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
 
     for (int i = 0; i < list.count; ++i) {
         const char* name = list.names[i];
+        if (static_fallback_only && !is_static_fallback_plugin(name)) {
+            log("plugin %s: skipped (dynpatch unavailable; patch exefs/main.npdm)", name);
+            continue;
+        }
         char path[160];
         void* nro = nullptr;
         void* nrr = nullptr;
@@ -763,9 +822,12 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
         if (rc != 0) {
             int rc_v2 = main_fn(reinterpret_cast<const FefwApi*>(&g_api_v2));
             if (rc_v2 == 0) {
+                ++g_runtime_status.loaded_plugin_count;
                 log("plugin %s: loaded via legacy API v2 fallback", name);
                 continue;
             }
+        } else {
+            ++g_runtime_status.loaded_plugin_count;
         }
         log("plugin %s: loaded, fefw_plugin_main -> %d", name, rc);
     }

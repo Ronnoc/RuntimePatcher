@@ -86,17 +86,18 @@ python tools/build_emulator_mod.py all --deploy   # build foundation (NRO loader
 - **NRO loader (default):** `FEFW_RuntimePatcher` ships `exefs/<main build id>.ips`, `exefs/subsdk9` (the small
   unified bootstrap those branch into) and `romfs/fefw/runtime_patcher.nro|nrr`, loaded after boot through the game's
   own `nn::ro`. Three mid-hook installation modes are supported:
-  - `--hook-mode hybrid` (default): `exefs/<main build id>.ips` keeps only the core runtime menu hooks (e.g. 6 sites:
-    `system_menu` + 5 Options-tab hooks) static, while all code plugins install unlimited mid-function hooks lazily at
-    runtime via `api->register_mid_hook_at()` (up to 262,144 sites across on-demand 64 KiB RW+RX pools, decoupled from
-    `FEFW_GAME_PROFILE`). Requires a KAC-patched `exefs/main.npdm` for code plugins; on emulators, if `main.npdm` is
-    missing, data mods and the Options > Mods menu still work and display a clear reminder while code plugins are
-    skipped cleanly (on real Horizon / Atmosphere with `.nro` code plugins installed, run `npdm_patcher` before
-    booting because unpermitted `svc 0x74` faults under Mesosphere; data-only setups without `.nro` plugins never
-    invoke `svc 0x74` and need no `main.npdm`). Public releases ship no game files — drag your own dumped vanilla
-    `main.npdm` (or game `exefs/` folder) onto the bundled `fefw_npdm_patcher.exe` (or run
-    `python npdm_patcher.py <vanilla main.npdm> exefs/main.npdm`). Pass `--no-npdm` to omit `exefs/main.npdm` when
-    building locally for redistribution.
+  - `--hook-mode hybrid` (default): `exefs/<main build id>.ips` keeps the profile's static hooks (core runtime menu
+    hooks plus any optional fallback plugin sites, up to 144 total) static, while all code plugins install unlimited
+    mid-function hooks lazily at runtime via `api->register_mid_hook_at()` (up to 262,144 sites across on-demand
+    64 KiB RW+RX pools, decoupled from `FEFW_GAME_PROFILE`). Requires a KAC-patched `exefs/main.npdm` for dynamic
+    code plugins; on emulators, if `main.npdm` is missing, data mods, the Options > Mods menu, and any plugin listed
+    in the profile's optional `static_fallback_plugins` allowlist still work (and can query `"fefw.runtime_status.v1"`
+    to show an in-menu reminder) while all other code plugins are skipped cleanly (on real Horizon / Atmosphere with
+    `.nro` code plugins installed, run `npdm_patcher` before booting because unpermitted `svc 0x74` faults under
+    Mesosphere; data-only setups without `.nro` plugins never invoke `svc 0x74` and need no `main.npdm`). Public
+    releases ship no game files — drag your own dumped vanilla `main.npdm` (or game `exefs/` folder) onto the bundled
+    `fefw_npdm_patcher.exe` (or run `python npdm_patcher.py <vanilla main.npdm> exefs/main.npdm`). Pass `--no-npdm` to
+    omit `exefs/main.npdm` when building locally for redistribution.
   - `--hook-mode dynamic`: `exefs/<main build id>.ips` redirects **only** the 8 PLT entries (320 bytes, zero static
     mid-hook IPS collisions) and installs all hooks dynamically via KAC-patched `exefs/main.npdm`.
   - `--hook-mode static`: legacy IPS-only mode (up to 144 static mid-hook sites in `main`'s `.text` tail cave; no
