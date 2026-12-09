@@ -11,17 +11,26 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 <!-- release: minor -->
 
+- Fixed `nx/src/nx_dynpatch.cpp` virtual-address allocation for `svcMapProcessMemory` (`KMemoryState::SharedCode`):
+  previously mapped into `AliasRegion` (InfoType 2/3), which Horizon OS, Eden/Yuzu/Citron, and Ryujinx reject with
+  `ResultInvalidMemoryRegion` (`0xDC01`). Dynamic mappings now search `AslrRegion` (InfoType 12/13) while strictly
+  excluding both `AliasRegion` and `HeapRegion` (`InfoType` 4/5), verified by host unit tests on shared
+  `subtract_va_spans` / `pick_va_gap` helpers.
+- Emulators (Eden, Citron, Ryujinx, Yuzu forks) now run dynamic `.nro` code plugins out of the box with **no
+  `exefs/main.npdm` patch required**; `tools/build_emulator_mod.py` now omits `exefs/main.npdm` by default (opt-in via
+  `--with-npdm` or `--npdm <path>` for strict KAC kernels such as real Switch Atmosphere).
 - Added optional `skill_row_limit` parameter to `synthesize_vfs_file` (`vfs_overlay.h`/`vfs_overlay.cpp`) and
   plumbed the plugin-probed skill-index mask (`"fefw.skill_mask_logged"`) on PC and Switch hosts: `Skill.bin`
   syntheses exceeding 4,096 rows no longer emit a false `[WARN]` when a widened (e.g. 15-bit) skill-index patch
   is active or before plugins have probed the binary, while still warning when rows exceed a confirmed active limit.
 - Added optional `static_fallback_plugins` allowlist to hooks/game profiles (`tools/game_profile.py`,
-  `tools/build_emulator_mod.py`, `nx/src/nx_game_hooks.cpp`): in Switch `--hook-mode hybrid`, when `exefs/main.npdm`
-  is unpatched and `dynpatch` is unavailable, plugins explicitly allowlisted in the profile (whose hooks are compiled
-  into static IPS slots) still load cleanly while all remaining dynamic `.nro` plugins are skipped without loading.
+  `tools/build_emulator_mod.py`, `nx/src/nx_game_hooks.cpp`): in Switch `--hook-mode hybrid`, if `dynpatch` is
+  unavailable (e.g. strict KAC kernel without patched `exefs/main.npdm`), plugins explicitly allowlisted in the
+  profile (whose hooks are compiled into static IPS slots) still load cleanly while remaining dynamic `.nro` plugins
+  are skipped without loading.
 - Added the read-only `FEFW_RUNTIME_STATUS_SERVICE_V1` (`"fefw.runtime_status.v1"`, `FefwRuntimeStatusV1`) service
   exposed via `api->get_service()` on both Switch and PC hosts so plugins can detect static-fallback mode, read the
-  exact skipped plugin count, and display an in-menu reminder to patch `exefs/main.npdm`.
+  exact skipped plugin count, and display an in-menu diagnostic alert.
 
 ## [0.6.2]
 

@@ -692,7 +692,7 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
 
 #if FEFW_HAS_DYN_HOOKS
     if (!fefw_nx::dynpatch::init(mb, static_cast<size_t>(FEFW_MAIN_TEXT_SIZE))) {
-        static const char kAlert[] = "patch main.npdm for code mods";
+        static const char kAlert[] = "dynamic hooks unavailable";
         fefw_foundation::set_runtime_alert(kAlert);
         g_runtime_status.dynpatch_available = 0u;
         g_runtime_status.runtime_alert = kAlert;
@@ -705,14 +705,14 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
         g_runtime_status.skipped_plugin_count = static_cast<uint16_t>(skipped_count);
 
         if (allowed_count == 0) {
-            log("dynpatch: unavailable (unpatched exefs/main.npdm); skipping %d code plugin(s) to avoid partial "
-                "initialization (run fefw_npdm_patcher on your vanilla main.npdm)",
+            log("dynpatch: unavailable; skipping %d code plugin(s) to avoid partial initialization "
+                "(on Atmosphere/strict KAC kernels, patch exefs/main.npdm with npdm_patcher)",
                 list.count);
             __atomic_store_n(&g_plugins_loaded, 1, __ATOMIC_RELEASE);
             return;
         }
-        log("dynpatch: unavailable (unpatched exefs/main.npdm); static-fallback mode active: loading %d allowlisted "
-            "plugin(s), skipping %d code plugin(s) (run fefw_npdm_patcher on your vanilla main.npdm)",
+        log("dynpatch: unavailable; static-fallback mode active: loading %d allowlisted plugin(s), "
+            "skipping %d code plugin(s) (on Atmosphere/strict KAC kernels, patch exefs/main.npdm with npdm_patcher)",
             allowed_count, skipped_count);
         static_fallback_only = true;
     } else {
@@ -797,7 +797,7 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     for (int i = 0; i < list.count; ++i) {
         const char* name = list.names[i];
         if (static_fallback_only && !is_static_fallback_plugin(name)) {
-            log("plugin %s: skipped (dynpatch unavailable; patch exefs/main.npdm)", name);
+            log("plugin %s: skipped (dynpatch unavailable)", name);
             continue;
         }
         char path[160];

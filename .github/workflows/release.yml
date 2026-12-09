@@ -145,12 +145,12 @@ jobs:
             echo "copy \`FEFW_RuntimePatcher/exefs/subsdk9\` into the game's exefs folder, next to \`main\`. Atmosphere: put"
             echo "the add-on's \`exefs\` in \`atmosphere/contents/<title id>/exefs/\`."
             echo
-            echo "**Enabling code plugins (\`.nro\`) — one-time NPDM patch:** this open-source release ships no game files."
-            echo "Drag your own dumped vanilla \`main.npdm\` (or the game's \`exefs/\` folder) onto"
-            echo "\`FEFW_RuntimePatcher/fefw_npdm_patcher.exe\` (Linux/macOS: \`python npdm_patcher.py <vanilla main.npdm> exefs/main.npdm\`)."
-            echo "It leaves your original dump untouched and creates \`FEFW_RuntimePatcher/exefs/main.npdm\` for unlimited dynamic"
-            echo "plugin hooks. Data-only mods (no \`.nro\` plugins) and the Options > Mods menu work without this step;"
-            echo "Atmosphere users installing \`.nro\` code plugins must apply this NPDM patch before booting."
+            echo "**Emulators (Windows / macOS / Linux):** dynamic \`.nro\` code plugins work out of the box — **no \`main.npdm\` patch is required**."
+            echo
+            echo "**Real Switch (Atmosphere / strict KAC kernels):** if you install \`.nro\` code plugins on Atmosphere,"
+            echo "apply the one-time NPDM KAC patch first by dragging your dumped vanilla \`main.npdm\` onto"
+            echo "\`FEFW_RuntimePatcher/fefw_npdm_patcher.exe\` (macOS/Linux: \`python npdm_patcher.py <vanilla main.npdm> exefs/main.npdm\`)."
+            echo "Data-only mods (no \`.nro\` plugins) never invoke code-mapping SVCs and need no \`main.npdm\`."
             echo
             echo "PC recompilation runtimes: unzip \`FEFW_RuntimePatcher-pc-$VERSION.zip\` into the runtime's mods folder"
             echo "(\`<mods>/FEFW_RuntimePatcher/exefs/fefw_runtime_patcher.dll\`). After updating the PC runtime or adding/updating"

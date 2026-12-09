@@ -89,19 +89,19 @@ python tools/build_emulator_mod.py all --deploy   # build foundation (NRO loader
   - `--hook-mode hybrid` (default): `exefs/<main build id>.ips` keeps the profile's static hooks (core runtime menu
     hooks plus any optional fallback plugin sites, up to 144 total) static, while all code plugins install unlimited
     mid-function hooks lazily at runtime via `api->register_mid_hook_at()` (up to 262,144 sites across on-demand
-    64 KiB RW+RX pools, decoupled from `FEFW_GAME_PROFILE`). Requires a KAC-patched `exefs/main.npdm` for dynamic
-    code plugins; on emulators, if `main.npdm` is missing, data mods, the Options > Mods menu, and any plugin listed
-    in the profile's optional `static_fallback_plugins` allowlist still work (and can query `"fefw.runtime_status.v1"`
-    to show an in-menu reminder) while all other code plugins are skipped cleanly (on real Horizon / Atmosphere with
-    `.nro` code plugins installed, run `npdm_patcher` before booting because unpermitted `svc 0x74` faults under
-    Mesosphere; data-only setups without `.nro` plugins never invoke `svc 0x74` and need no `main.npdm`). Public
-    releases ship no game files — drag your own dumped vanilla `main.npdm` (or game `exefs/` folder) onto the bundled
-    `fefw_npdm_patcher.exe` (or run `python npdm_patcher.py <vanilla main.npdm> exefs/main.npdm`). Pass `--no-npdm` to
-    omit `exefs/main.npdm` when building locally for redistribution.
+    64 KiB RW+RX pools, decoupled from `FEFW_GAME_PROFILE`). **Works out of the box on emulators (Eden, Citron,
+    Ryujinx, Yuzu forks) with no `exefs/main.npdm` patch required** (so Windows, macOS, Linux, and Steam Deck
+    players need zero extra steps and avoid multi-mod `main.npdm` conflicts). Only strict Horizon kernels that enforce
+    KAC SVC masks (such as real Switch CFW Atmosphere when `.nro` code plugins are installed) need a KAC-patched
+    `exefs/main.npdm` — use `--with-npdm` / `--npdm <path>` when building locally, or run the bundled clean-room
+    `fefw_npdm_patcher` / `tools/npdm_patcher.py` on your own dumped vanilla `main.npdm`. If `dynpatch` is
+    unavailable on a strict kernel, data mods, the Options > Mods menu, and any plugin listed in
+    `static_fallback_plugins` still work while remaining dynamic code plugins are skipped cleanly.
   - `--hook-mode dynamic`: `exefs/<main build id>.ips` redirects **only** the 8 PLT entries (320 bytes, zero static
-    mid-hook IPS collisions) and installs all hooks dynamically via KAC-patched `exefs/main.npdm`.
+    mid-hook IPS collisions) and installs all hooks dynamically at runtime (no `main.npdm` needed on emulators;
+    requires KAC-patched `exefs/main.npdm` on Atmosphere).
   - `--hook-mode static`: legacy IPS-only mode (up to 144 static mid-hook sites in `main`'s `.text` tail cave; no
-    `main.npdm` patch required).
+    dynamic SVCs or `main.npdm` required on any target).
   All three modes share the exact same unified `exefs/subsdk9` and plugin `.nro` files.
   Atmosphere loads `subsdk9` from the add-on's exefs; Eden started from a loose exefs folder does not layer new exefs
   files, so deploy also copies `subsdk9` next to the game's `main` (`FEFW_GAME_EXEFS`). No rtld patch.

@@ -2955,6 +2955,44 @@ static void test_runtime_status_service_abi() {
     CHECK(std::string(got->runtime_alert) == "patch main.npdm for code mods");
 }
 
+static void test_dynpatch_aslr_span_exclusion() {
+    using namespace fefw_foundation::dynpatch;
+
+    // 1. Typical 39-bit Horizon OS layout: AslrRegion contains AliasRegion and HeapRegion carved out of it.
+    //    SharedCode / AliasCode / CodeMemory mappings MUST avoid both AliasRegion and HeapRegion.
+    const VaSpan aslr_block{0x08000000ull, 0x4000000000ull};
+    const VaSpan excl_alias{0x1000000000ull, 0x2000000000ull};
+    const VaSpan excl_heap{0x2000000000ull, 0x2800000000ull};
+    const VaSpan excl_rx{0x08000000ull, 0x08010000ull};
+    const VaSpan excludes[3] = {excl_alias, excl_heap, excl_rx};
+
+    VaSpan out[16];
+    size_t n = subtract_va_spans(aslr_block, excludes, 3, out, 16);
+    CHECK(n == 2);
+    if (n == 2) {
+        CHECK(out[0].lo == 0x08010000ull && out[0].hi == 0x1000000000ull);
+        CHECK(out[1].lo == 0x2800000000ull && out[1].hi == 0x4000000000ull);
+    }
+    CHECK(pick_va_gap(out, n, 0x1000, false) == 0x08010000ull);
+    CHECK(pick_va_gap(out, n, 0x10000, true) == 0x4000000000ull - 0x10000ull);
+
+    // 2. Regression: a free block wholly inside AliasRegion or HeapRegion must yield 0 valid spans
+    //    (passing AliasRegion to svcMapProcessMemory triggers ResultInvalidMemoryRegion 0xDC01 on HOS/Eden/Ryujinx).
+    CHECK(subtract_va_spans({0x1000000000ull, 0x1000200000ull}, excludes, 2, out, 16) == 0);
+    CHECK(subtract_va_spans({0x2000000000ull, 0x2000200000ull}, excludes, 2, out, 16) == 0);
+
+    // 3. Unaligned exclusion boundaries must round defensively (lower cut down, upper cut up) to 4 KiB pages.
+    const VaSpan unaligned_excl[1] = {{0x08001234ull, 0x08002ABCull}};
+    n = subtract_va_spans({0x08000000ull, 0x08005000ull}, unaligned_excl, 1, out, 16);
+    CHECK(n == 2);
+    if (n == 2) {
+        CHECK(out[0].lo == 0x08000000ull && out[0].hi == 0x08001000ull);
+        CHECK(out[1].lo == 0x08003000ull && out[1].hi == 0x08005000ull);
+    }
+    CHECK(pick_va_gap(out, n, 0x2000, false) == 0x08003000ull);
+    CHECK(pick_va_gap(out, n, 0x3000, false) == 0ull);
+}
+
 int main() {
     test_table_roundtrip();
     test_upsert_appends();
@@ -2989,6 +3027,7 @@ int main() {
     test_bulk_target_and_sarc_conflict_warnings();
     test_sarc_bnsh_alignment_and_batch_group_ops();
     test_runtime_status_service_abi();
+    test_dynpatch_aslr_span_exclusion();
     std::printf("%d passed, %d failed\n", g_passed, g_failed);
     return g_failed ? EXIT_FAILURE : EXIT_SUCCESS;
 }

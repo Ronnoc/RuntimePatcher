@@ -25,6 +25,8 @@ using namespace fefw_foundation::dynpatch;
 constexpr uint32_t kCurProcessHandle = 0xFFFF8001u;
 constexpr uint32_t kInfoAliasRegionAddress = 2u;
 constexpr uint32_t kInfoAliasRegionSize = 3u;
+constexpr uint32_t kInfoHeapRegionAddress = 4u;
+constexpr uint32_t kInfoHeapRegionSize = 5u;
 constexpr uint32_t kInfoAslrRegionAddress = 12u;
 constexpr uint32_t kInfoAslrRegionSize = 13u;
 constexpr uint32_t kInfoMesosphereCurrentProcess = 65001u;
@@ -182,56 +184,6 @@ void flush_icache_dual(uintptr_t rw_addr, uintptr_t rx_addr, size_t len) {
 }
 
 // ------------------------------------------------------------------------------------------------
-// Virtual address free-gap search (never queries addr == 0)
-// ------------------------------------------------------------------------------------------------
-uintptr_t find_free_range(uintptr_t region_lo, uintptr_t region_hi, size_t size, bool prefer_high,
-                          uintptr_t excl_lo = 0, uintptr_t excl_hi = 0) {
-    if (region_lo == 0 || region_hi <= region_lo || size == 0 || (size & 0xFFFu) != 0) return 0;
-    if (region_hi - region_lo < size) return 0;
-
-    uintptr_t best = 0;
-    uintptr_t cur = region_lo;
-    for (uint32_t guard = 0; guard < 0x10000 && cur < region_hi; ++guard) {
-        MemoryInfo mi{};
-        if (svc_query_memory(&mi, cur) != 0) break;
-        uintptr_t blk_lo = static_cast<uintptr_t>(mi.addr);
-        uintptr_t blk_hi = blk_lo + static_cast<uintptr_t>(mi.size);
-        if (blk_hi <= cur) break;
-
-        if ((mi.type & 0xFFu) == kMemStateFree) {
-            uintptr_t lo = (blk_lo > region_lo ? blk_lo : region_lo);
-            uintptr_t hi = (blk_hi < region_hi ? blk_hi : region_hi);
-            lo = (lo + 0xFFFu) & ~uintptr_t(0xFFFu);
-            hi &= ~uintptr_t(0xFFFu);
-            uintptr_t seg_lo[2] = {lo, 0};
-            uintptr_t seg_hi[2] = {hi, 0};
-            int nseg = 1;
-            if (excl_hi > excl_lo && lo < excl_hi && hi > excl_lo) {
-                nseg = 0;
-                if (excl_lo > lo) {
-                    seg_lo[nseg] = lo;
-                    seg_hi[nseg] = excl_lo & ~uintptr_t(0xFFFu);
-                    ++nseg;
-                }
-                if (hi > excl_hi) {
-                    seg_lo[nseg] = (excl_hi + 0xFFFu) & ~uintptr_t(0xFFFu);
-                    seg_hi[nseg] = hi;
-                    ++nseg;
-                }
-            }
-            for (int s = 0; s < nseg; ++s) {
-                if (seg_hi[s] > seg_lo[s] && seg_hi[s] - seg_lo[s] >= size) {
-                    if (!prefer_high) return seg_lo[s];
-                    best = seg_hi[s] - size;
-                }
-            }
-        }
-        cur = blk_hi;
-    }
-    return best;
-}
-
-// ------------------------------------------------------------------------------------------------
 // Runtime state (lock-free two-level chunked slot directory + on-demand 64 KiB trampoline pools)
 // ------------------------------------------------------------------------------------------------
 struct DynSlot {
@@ -254,6 +206,8 @@ uintptr_t g_main_base = 0;
 size_t g_main_text_size = 0;
 uintptr_t g_alias_base = 0;
 uintptr_t g_alias_end = 0;
+uintptr_t g_heap_base = 0;
+uintptr_t g_heap_end = 0;
 uintptr_t g_aslr_base = 0;
 uintptr_t g_aslr_end = 0;
 
@@ -262,6 +216,59 @@ DynPool g_pools[kMaxPools];
 
 uint32_t g_slot_count = 0;
 DynSlot* g_slot_chunks[kMaxChunks];  // 8 KiB .bss -> 262,144 lock-free slots allocated 256 at a time
+
+// ------------------------------------------------------------------------------------------------
+// Virtual address free-gap search (never queries addr == 0).
+// Horizon OS KPageTableBase::CanContain requires SharedCode / AliasCode / CodeMemory mappings
+// to lie inside AslrRegion (m_alias_code_region) and STRICTLY OUTSIDE both AliasRegion and
+// HeapRegion (which are carved out of AslrRegion).
+// ------------------------------------------------------------------------------------------------
+uintptr_t find_free_aslr_range(uintptr_t region_lo, uintptr_t region_hi, size_t size, bool prefer_high,
+                               uintptr_t excl_lo = 0, uintptr_t excl_hi = 0) {
+    if (region_lo == 0 || region_hi <= region_lo || size == 0 || (size & 0xFFFu) != 0) return 0;
+    if (region_hi - region_lo < size) return 0;
+
+    const VaSpan excludes[3] = {
+        {g_alias_base, g_alias_end},
+        {g_heap_base, g_heap_end},
+        {excl_lo, excl_hi},
+    };
+
+    uintptr_t best = 0;
+    uintptr_t cur = region_lo;
+    for (uint32_t guard = 0; guard < 0x10000 && cur < region_hi; ++guard) {
+        // Fast-skip if `cur` already lies inside an excluded sub-region.
+        bool skipped = false;
+        for (int e = 0; e < 3; ++e) {
+            if (excludes[e].hi > excludes[e].lo && cur >= excludes[e].lo && cur < excludes[e].hi) {
+                cur = static_cast<uintptr_t>(excludes[e].hi);
+                skipped = true;
+                break;
+            }
+        }
+        if (skipped) continue;
+        if (cur >= region_hi) break;
+
+        MemoryInfo mi{};
+        if (svc_query_memory(&mi, cur) != 0) break;
+        uintptr_t blk_lo = static_cast<uintptr_t>(mi.addr);
+        uintptr_t blk_hi = blk_lo + static_cast<uintptr_t>(mi.size);
+        if (blk_hi <= cur) break;
+
+        if ((mi.type & 0xFFu) == kMemStateFree) {
+            VaSpan avail{blk_lo > region_lo ? blk_lo : region_lo, blk_hi < region_hi ? blk_hi : region_hi};
+            VaSpan segs[16];
+            size_t nseg = subtract_va_spans(avail, excludes, 3, segs, 16);
+            uintptr_t cand = static_cast<uintptr_t>(pick_va_gap(segs, nseg, size, prefer_high));
+            if (cand) {
+                if (!prefer_high) return cand;
+                if (cand > best) best = cand;
+            }
+        }
+        cur = blk_hi;
+    }
+    return best;
+}
 
 uintptr_t current_thread_id() {
     uintptr_t tid = 0;
@@ -313,25 +320,25 @@ DynSlot* ensure_slot_chunk(uint32_t slot) {
 }
 
 bool probe_map_process_memory(uintptr_t main_base) {
-    if (!g_alias_base || g_alias_end <= g_alias_base) return false;
-    uintptr_t search_lo = g_alias_base;
+    if (!g_aslr_base || g_aslr_end <= g_aslr_base) return false;
+    uintptr_t search_lo = g_aslr_base;
     uint32_t last_rc = 0;
     for (int attempt = 0; attempt < 8; ++attempt) {
-        uintptr_t alias_va = find_free_range(search_lo, g_alias_end, 0x1000, false);
-        if (!alias_va) break;
-        uint32_t rc = svc_map_process_memory(alias_va, g_proc, main_base, 0x1000);
+        uintptr_t map_va = find_free_aslr_range(search_lo, g_aslr_end, 0x1000, false);
+        if (!map_va) break;
+        uint32_t rc = svc_map_process_memory(map_va, g_proc, main_base, 0x1000);
         if (rc == 0) {
             uint32_t w_orig = *reinterpret_cast<const uint32_t*>(main_base);
-            uint32_t w_alias = *reinterpret_cast<const uint32_t*>(alias_va);
-            svc_unmap_process_memory(alias_va, g_proc, main_base, 0x1000);
+            uint32_t w_alias = *reinterpret_cast<const uint32_t*>(map_va);
+            svc_unmap_process_memory(map_va, g_proc, main_base, 0x1000);
             if (w_orig == w_alias) return true;
-            log("dynpatch: alias probe readback mismatch (%08x != %08x)", w_alias, w_orig);
+            log("dynpatch: map probe readback mismatch (%08x != %08x)", w_alias, w_orig);
             return false;
         }
         last_rc = rc;
-        search_lo = alias_va + 0x1000;
+        search_lo = map_va + 0x1000;
     }
-    log("dynpatch: unavailable (svcMapProcessMemory rc=0x%x; check patched exefs/main.npdm)", last_rc);
+    log("dynpatch: unavailable (svcMapProcessMemory rc=0x%x; on strict KAC kernels check exefs/main.npdm)", last_rc);
     return false;
 }
 
@@ -365,11 +372,11 @@ bool allocate_pool(uint32_t pool_idx, const char** out_kind) {
     uintptr_t rx_va = 0;
     if (main_end < win_hi) {
         uintptr_t above_lo = (main_end > win_lo) ? main_end : win_lo;
-        rx_va = find_free_range(above_lo, win_hi, kPoolSize, false);
+        rx_va = find_free_aslr_range(above_lo, win_hi, kPoolSize, false);
     }
     if (!rx_va && win_lo < g_main_base) {
         uintptr_t below_hi = (g_main_base < win_hi) ? g_main_base : win_hi;
-        rx_va = find_free_range(win_lo, below_hi, kPoolSize, true);
+        rx_va = find_free_aslr_range(win_lo, below_hi, kPoolSize, true);
     }
     if (!rx_va) {
         log("dynpatch: pool %u: no 64 KiB ASLR gap within +-128 MiB of main %p", pool_idx,
@@ -382,12 +389,12 @@ bool allocate_pool(uint32_t pool_idx, const char** out_kind) {
     uintptr_t rw_va = 0;
     uint32_t code_h = 0;
 
-    // Method 1: svcMapProcessCodeMemory (0x77) + RX perm (0x73) + persistent Alias RW map (0x74).
+    // Method 1: svcMapProcessCodeMemory (0x77) + RX perm (0x73) + persistent SharedCode RW map (0x74, in ASLR).
     uint32_t rc = svc_map_process_code_memory(g_proc, rx_va, heap_src, kPoolSize);
     if (rc == 0) {
         rc = svc_set_process_memory_permission(g_proc, rx_va, kPoolSize, kPermRX);
         if (rc == 0) {
-            rw_va = find_free_range(g_alias_base, g_alias_end, kPoolSize, false);
+            rw_va = find_free_aslr_range(g_aslr_base, g_aslr_end, kPoolSize, false, rx_va, rx_va + kPoolSize);
             if (rw_va) {
                 rc = svc_map_process_memory(rw_va, g_proc, rx_va, kPoolSize);
             } else {
@@ -395,7 +402,7 @@ bool allocate_pool(uint32_t pool_idx, const char** out_kind) {
             }
         }
         if (rc == 0) {
-            pool_kind = "MapProcessCodeMemory+Alias";
+            pool_kind = "MapProcessCodeMemory+SharedCode";
         } else {
             svc_unmap_process_code_memory(g_proc, rx_va, heap_src, kPoolSize);
             rw_va = 0;
@@ -406,7 +413,7 @@ bool allocate_pool(uint32_t pool_idx, const char** out_kind) {
     if (!pool_kind) {
         rc = svc_create_code_memory(&code_h, heap_src, kPoolSize);
         if (rc == 0) {
-            rw_va = find_free_range(g_aslr_base, g_aslr_end, kPoolSize, false, rx_va, rx_va + kPoolSize);
+            rw_va = find_free_aslr_range(g_aslr_base, g_aslr_end, kPoolSize, false, rx_va, rx_va + kPoolSize);
             uint32_t rc_rw = rw_va ? svc_control_code_memory(code_h, kCodeMapOpMapOwner, rw_va, kPoolSize, kPermRW)
                                    : 0xFFFFFFFFu;
             uint32_t rc_rx =
@@ -424,7 +431,7 @@ bool allocate_pool(uint32_t pool_idx, const char** out_kind) {
     }
 
     if (!pool_kind) {
-        log("dynpatch: pool %u mapping failed (rc=0x%x; check patched exefs/main.npdm)", pool_idx, rc);
+        log("dynpatch: pool %u mapping failed (rc=0x%x; on strict KAC kernels check exefs/main.npdm)", pool_idx, rc);
         return false;
     }
 
@@ -451,10 +458,10 @@ bool patch_main_u32(uintptr_t main_rel_va, uint32_t expected_cur, uint32_t new_i
     uintptr_t page_va = target_va & ~uintptr_t(0xFFFu);
     size_t page_off = static_cast<size_t>(target_va & 0xFFFu);
 
-    uintptr_t search_lo = g_alias_base;
+    uintptr_t search_lo = g_aslr_base;
     uint32_t last_rc = 0;
     for (int attempt = 0; attempt < 8; ++attempt) {
-        uintptr_t alias_va = find_free_range(search_lo, g_alias_end, 0x1000, false);
+        uintptr_t alias_va = find_free_aslr_range(search_lo, g_aslr_end, 0x1000, false);
         if (!alias_va) break;
         uint32_t rc = svc_map_process_memory(alias_va, g_proc, page_va, 0x1000);
         if (rc == 0) {
@@ -500,13 +507,20 @@ bool init(uintptr_t main_base, size_t main_text_size) {
         g_proc = kCurProcessHandle;
     }
 
-    // 2. Discover Alias and ASLR virtual address regions.
+    // 2. Discover Alias, Heap, and ASLR virtual address regions.
     uint64_t alias_addr = 0, alias_size = 0;
     if (svc_get_info(&alias_addr, kInfoAliasRegionAddress, kCurProcessHandle, 0) == 0 &&
         svc_get_info(&alias_size, kInfoAliasRegionSize, kCurProcessHandle, 0) == 0 && alias_addr != 0 &&
         alias_size >= 0x1000) {
         g_alias_base = static_cast<uintptr_t>(alias_addr);
         g_alias_end = g_alias_base + static_cast<uintptr_t>(alias_size);
+    }
+    uint64_t heap_addr = 0, heap_size = 0;
+    if (svc_get_info(&heap_addr, kInfoHeapRegionAddress, kCurProcessHandle, 0) == 0 &&
+        svc_get_info(&heap_size, kInfoHeapRegionSize, kCurProcessHandle, 0) == 0 && heap_addr != 0 &&
+        heap_size >= 0x1000) {
+        g_heap_base = static_cast<uintptr_t>(heap_addr);
+        g_heap_end = g_heap_base + static_cast<uintptr_t>(heap_size);
     }
     uint64_t aslr_addr = 0, aslr_size = 0;
     if (svc_get_info(&aslr_addr, kInfoAslrRegionAddress, kCurProcessHandle, 0) == 0 &&

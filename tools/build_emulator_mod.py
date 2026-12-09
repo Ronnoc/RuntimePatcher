@@ -103,12 +103,13 @@ MODULE_NAME = "subsdk9"
 LOADER = "nro"
 # Mid-hook mode (NRO loader):
 #   "hybrid"  = default: static IPS stubs for profile runtime hooks (e.g. 6 menu sites) + dynamic runtime code
-#               patching (Route B, up to 262,144 plugin sites) via KAC-patched exefs/main.npdm
-#   "dynamic" = pure Route B dynamic code patching (PLT-only IPS, 0 static mid-hooks; requires patched exefs/main.npdm)
-#   "static"  = legacy IPS mid-hook stubs in main's .text tail (no main.npdm needed; <= 144 hooks)
+#               patching (Route B, up to 262,144 plugin sites). Works out of the box on emulators (Eden/Citron/Ryujinx)
+#               without exefs/main.npdm; strict KAC kernels (Atmosphere) can opt in via --with-npdm / npdm_patcher.
+#   "dynamic" = pure Route B dynamic code patching (PLT-only IPS, 0 static mid-hooks)
+#   "static"  = legacy IPS mid-hook stubs in main's .text tail (<= 144 hooks)
 HOOK_MODE = "hybrid"
-NPDM_PATH = None                # optional explicit path to vanilla main.npdm (defaults to GAME_EXEFS/main.npdm)
-NO_NPDM = False                 # when True, omit exefs/main.npdm even if GAME_EXEFS has one (public/redistribution build)
+NPDM_PATH = None                # optional explicit path to vanilla main.npdm (opt-in for Atmosphere / strict KAC)
+NO_NPDM = True                  # default True: emulators need no exefs/main.npdm; opt in via --with-npdm or --npdm
 NRO_ROMFS_DIR = "fefw"          # <pkg>/romfs/fefw/<NRO_BASENAME>.nro + .nrr
 
 sys.path.insert(0, TOOLS_DIR)
@@ -797,38 +798,32 @@ def build_foundation(jobs: int):
             patched = npdm_patcher.patch_npdm_file(src_npdm, dst_npdm)
             print(f"[+] patched exefs/main.npdm ({len(patched)} bytes; KAC code-patch SVCs enabled)")
         elif needs_npdm:
-            print("[i] exefs/main.npdm omitted (no local vanilla main.npdm or --no-npdm set); "
-                  "users should run fefw_npdm_patcher on their own dumped main.npdm to enable code plugins")
+            print("[i] exefs/main.npdm omitted (not needed on emulators; pass --with-npdm or use npdm_patcher "
+                  "only for strict KAC kernels such as Atmosphere)")
         extra_meta = {"hook_mode": HOOK_MODE, "has_npdm": bool(src_npdm)}
         if PROFILE:
             extra_meta["profile_sha256"] = game_profile.fingerprint(PROFILE)
         fefw_version.write_version_json(os.path.join(pkg, "version.json"), FOUNDATION_DIR, "switch", extra_meta)
         with open(os.path.join(pkg, "README.txt"), "w", encoding="utf-8") as f:
             if HOOK_MODE == "hybrid":
-                fb_note = (
-                    "Without exefs/main.npdm, data mods, Options > Mods, and allowlisted static-fallback plugins still work.\n"
-                    if PROFILE.get("static_fallback_plugins") else
-                    "Without exefs/main.npdm, data mods and Options > Mods still work.\n"
-                )
                 npdm_note = (
-                    "exefs/main.npdm is already patched for dynamic plugin hooks.\n"
+                    "exefs/main.npdm is included (KAC-patched for strict kernels such as Atmosphere).\n"
                     if src_npdm else
-                    "To enable code plugins (.nro), drag your dumped vanilla main.npdm (or game exefs folder)\n"
-                    "onto fefw_npdm_patcher.exe (or run `python npdm_patcher.py <vanilla main.npdm> exefs/main.npdm`)\n"
-                    "to generate exefs/main.npdm. " + fb_note
+                    "Emulators (Eden / Citron / Ryujinx) need no main.npdm patch. On strict KAC kernels\n"
+                    "(real Switch Atmosphere), run npdm_patcher on your dumped vanilla main.npdm.\n"
                 )
                 f.write(f"FEFW RuntimePatcher {VERSION} (NRO loader, hybrid dynamic hook mode)\n"
                         "exefs/<main build id>.ips redirects main's 8 nn::fs / nn::hid PLT entries and the core\n"
-                        "runtime menu hooks to exefs/subsdk9. Code plugins install unlimited mid-function hooks\n"
-                        "lazily at runtime via KAC-patched exefs/main.npdm (no 144-slot IPS cave limit).\n"
+                        "runtime menu hooks to exefs/subsdk9. Code plugins install up to 262,144 mid-function hooks\n"
+                        "lazily at runtime (no 144-slot IPS cave limit).\n"
                         + npdm_note +
                         "Required by every FEFW mod; enable it in the emulator's add-on list.\n")
             elif HOOK_MODE == "dynamic":
                 npdm_note = (
-                    "exefs/main.npdm is already patched for dynamic hooks.\n"
+                    "exefs/main.npdm is included (KAC-patched for strict kernels such as Atmosphere).\n"
                     if src_npdm else
-                    "Drag your dumped vanilla main.npdm onto fefw_npdm_patcher.exe (or run\n"
-                    "`python npdm_patcher.py <vanilla main.npdm> exefs/main.npdm`) to generate exefs/main.npdm.\n"
+                    "Emulators need no main.npdm patch. On strict KAC kernels (Atmosphere), run npdm_patcher\n"
+                    "on your dumped vanilla main.npdm to generate exefs/main.npdm.\n"
                 )
                 f.write(f"FEFW RuntimePatcher {VERSION} (NRO loader, dynamic hook mode)\n"
                         "exefs/<main build id>.ips redirects only main's 8 nn::fs / nn::hid PLT entries to the\n"
@@ -1424,12 +1419,14 @@ def main():
                          "static: subsdk9 in game exefs (fallback)")
     ap.add_argument("--hook-mode", choices=["hybrid", "dynamic", "static"], default="hybrid",
                     help="hybrid (default): static IPS for core runtime menu hooks + dynamic runtime code patching "
-                         "for all plugin hooks (up to 262,144 sites via patched exefs/main.npdm); "
+                         "for all plugin hooks (up to 262,144 sites; works on emulators without main.npdm); "
                          "dynamic: PLT-only IPS + all hooks dynamic; "
-                         "static: legacy IPS-only mid-hooks (no main.npdm needed, <= 144 hooks)")
-    ap.add_argument("--npdm", help="path to vanilla main.npdm for hybrid/dynamic mode (default: <game-exefs>/main.npdm)")
+                         "static: legacy IPS-only mid-hooks (<= 144 hooks)")
+    ap.add_argument("--with-npdm", action="store_true",
+                    help="bundle KAC-patched exefs/main.npdm from <game-exefs>/main.npdm (only needed for strict KAC kernels like Atmosphere)")
+    ap.add_argument("--npdm", help="explicit path to vanilla main.npdm to patch and bundle (implies --with-npdm)")
     ap.add_argument("--no-npdm", action="store_true",
-                    help="omit exefs/main.npdm even when vanilla main.npdm is present (redistribution / public build)")
+                    help="omit exefs/main.npdm (default; kept for CLI compatibility)")
     ap.add_argument("--foundation-pkg", help="override foundation package folder name (default: FEFW_RuntimePatcher)")
     ap.add_argument("--mods-dir", action="append", help="mod source folder (repeatable; default ./mods)")
     ap.add_argument("--out-dir", help="root for release/emulator_ready/ (default: this repo)")
@@ -1447,7 +1444,8 @@ def main():
         MODS_DIRS = [os.path.abspath(d) for d in args.mods_dir]
     LOADER = "static" if args.target == "probe" else args.loader  # the NRO probe runs inside static subsdk9
     HOOK_MODE = "static" if LOADER == "static" else args.hook_mode
-    NO_NPDM = bool(args.no_npdm)
+    want_npdm = bool(args.with_npdm or args.npdm) and not bool(args.no_npdm)
+    NO_NPDM = not want_npdm
     if args.npdm:
         NPDM_PATH = os.path.abspath(args.npdm)
     if args.foundation_pkg:

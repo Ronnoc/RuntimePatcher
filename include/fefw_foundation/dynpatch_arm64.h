@@ -234,5 +234,70 @@ inline bool emit_dyn_site_stub(uint8_t* rw_buf, uint64_t stub_rx, uint64_t commo
     return off == kStubStride;
 }
 
+// Half-open virtual address interval [lo, hi).
+struct VaSpan {
+    uint64_t lo;
+    uint64_t hi;
+};
+
+// Subtract `excludes[0..nexcl)` from page-aligned `avail`, writing surviving page-aligned sub-spans
+// into `out[0..max_out)` and returning the count. Used by the Switch dynamic hooking backend to keep
+// SharedCode / AliasCode / CodeMemory mappings inside AslrRegion and strictly outside AliasRegion
+// and HeapRegion (per Horizon OS KPageTableBase::CanContain).
+inline size_t subtract_va_spans(VaSpan avail, const VaSpan* excludes, size_t nexcl, VaSpan* out, size_t max_out) {
+    if (!out || max_out == 0) return 0;
+    uint64_t lo = (avail.lo + 0xFFFull) & ~uint64_t(0xFFFull);
+    uint64_t hi = avail.hi & ~uint64_t(0xFFFull);
+    if (hi <= lo) return 0;
+
+    constexpr size_t kCap = 16;
+    VaSpan cur[kCap];
+    cur[0] = {lo, hi};
+    size_t ncur = 1;
+
+    for (size_t e = 0; e < nexcl && ncur > 0; ++e) {
+        if (!excludes || excludes[e].hi <= excludes[e].lo) continue;
+        VaSpan next[kCap];
+        size_t nnext = 0;
+        for (size_t s = 0; s < ncur; ++s) {
+            uint64_t slo = cur[s].lo;
+            uint64_t shi = cur[s].hi;
+            if (shi <= excludes[e].lo || slo >= excludes[e].hi) {
+                if (nnext < kCap) next[nnext++] = {slo, shi};
+            } else {
+                if (excludes[e].lo > slo && nnext < kCap) {
+                    uint64_t cut = excludes[e].lo & ~uint64_t(0xFFFull);
+                    if (cut > slo) next[nnext++] = {slo, cut};
+                }
+                if (shi > excludes[e].hi && nnext < kCap) {
+                    uint64_t cut = (excludes[e].hi + 0xFFFull) & ~uint64_t(0xFFFull);
+                    if (cut >= excludes[e].hi && shi > cut) next[nnext++] = {cut, shi};
+                }
+            }
+        }
+        for (size_t s = 0; s < nnext; ++s) cur[s] = next[s];
+        ncur = nnext;
+    }
+
+    size_t count = ncur < max_out ? ncur : max_out;
+    for (size_t i = 0; i < count; ++i) out[i] = cur[i];
+    return count;
+}
+
+// Pick the lowest (`prefer_high == false`) or highest (`prefer_high == true`) page-aligned address
+// of size `size` from `spans[0..nspans)`, or 0 if none fits.
+inline uint64_t pick_va_gap(const VaSpan* spans, size_t nspans, size_t size, bool prefer_high) {
+    if (!spans || size == 0 || (size & 0xFFFu) != 0) return 0;
+    uint64_t best = 0;
+    for (size_t i = 0; i < nspans; ++i) {
+        if (spans[i].hi > spans[i].lo && spans[i].hi - spans[i].lo >= size) {
+            if (!prefer_high) return spans[i].lo;
+            uint64_t cand = spans[i].hi - size;
+            if (cand > best) best = cand;
+        }
+    }
+    return best;
+}
+
 }  // namespace dynpatch
 }  // namespace fefw_foundation
