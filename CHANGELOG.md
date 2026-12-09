@@ -9,7 +9,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
-<!-- release: minor -->
+## [0.7.0]
 
 - Fixed `nx/src/nx_dynpatch.cpp` virtual-address allocation for `svcMapProcessMemory` (`KMemoryState::SharedCode`):
   previously mapped into `AliasRegion` (InfoType 2/3), which Horizon OS, Eden/Yuzu/Citron, and Ryujinx reject with
