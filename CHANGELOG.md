@@ -9,6 +9,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+## [0.7.1]
+
 - Rebuilt the Switch/emulator release against the updated static-fallback game profile.
 
 ## [0.7.0]
