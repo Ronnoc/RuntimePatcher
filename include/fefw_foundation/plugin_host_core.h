@@ -71,7 +71,7 @@ namespace fefw_foundation {
 // ------------------------------------------------------------------------------------------------
 class SettingsStore {
 public:
-    static constexpr int kMaxEntries = 64;
+    static constexpr int kMaxEntries = 256;
     static constexpr int kKeyLen = 64;
     static constexpr int kValueLen = 128;
     static constexpr size_t kMaxIniBytes = kMaxEntries * (kKeyLen + kValueLen + 2);

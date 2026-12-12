@@ -250,6 +250,24 @@ static void test_settings_store() {
     round.parse_ini(out, n);
     CHECK(round.count() == s.count());
     CHECK(round.get("gamma", buf, sizeof(buf)) == 2 && std::strcmp(buf, "42") == 0);
+
+    // Regression: multi-mod setups exceed the original 64-entry cap; verify >64 keys persist cleanly.
+    SettingsStore many;
+    for (int i = 0; i < 100; ++i) {
+        char k[32], v[16];
+        std::snprintf(k, sizeof(k), "mod.key_%03d", i);
+        std::snprintf(v, sizeof(v), "%d", i);
+        CHECK(many.set(k, v) == 0);
+    }
+    CHECK(many.count() == 100);
+    std::vector<char> big_ini(SettingsStore::kMaxIniBytes);
+    size_t big_n = many.format_ini(big_ini.data(), big_ini.size());
+    CHECK(big_n > 0);
+    SettingsStore many_round;
+    many_round.parse_ini(big_ini.data(), big_n);
+    CHECK(many_round.count() == 100);
+    CHECK(many_round.get("mod.key_064", buf, sizeof(buf)) == 2 && std::strcmp(buf, "64") == 0);
+    CHECK(many_round.get("mod.key_099", buf, sizeof(buf)) == 2 && std::strcmp(buf, "99") == 0);
 }
 
 struct FakeGameEnv {

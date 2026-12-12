@@ -227,7 +227,11 @@ int fefw_nx::settings_get(const char* key, char* out, size_t out_size) {
 int fefw_nx::settings_set(const char* key, const char* value) {
     if (!key || !value) return -1;
     ensure_loaded();
-    if (g_store.set(key, value) != 0) return -1;
+    if (g_store.set(key, value) != 0) {
+        fefw_nx::log("settings: cannot store '%s' (count=%d/%d)", key, g_store.count(),
+                     fefw_foundation::SettingsStore::kMaxEntries);
+        return -1;
+    }
     g_dirty = true;
     g_failures = 0;
     settings_flush();

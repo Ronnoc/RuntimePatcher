@@ -983,7 +983,11 @@ int api_settings_set(const char* key, const char* value) {
     if (!key || !value) return -1;
     static fefw_foundation::SettingsStore store;
     load_settings_file(store);
-    if (store.set(key, value) != 0) return -1;
+    if (store.set(key, value) != 0) {
+        logf(1, "settings: cannot store '%s' (count=%d/%d)", key, store.count(),
+             fefw_foundation::SettingsStore::kMaxEntries);
+        return -1;
+    }
     if (g_settings_path.empty()) return 0;
     static char buf[fefw_foundation::SettingsStore::kMaxIniBytes];
     size_t n = store.format_ini(buf, sizeof(buf));
