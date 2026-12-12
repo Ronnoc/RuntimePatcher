@@ -105,12 +105,14 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
 // When `notes` is non-null, appends human-readable diagnostic lines (e.g. per-mod Skill.bin row ranges).
 // `skill_row_limit` is the active runtime Skill.bin row ceiling when already probed (e.g. 4096 for 12-bit,
 // 32768 for 15-bit), or 0 when not yet probed at synthesis time.
+// Only hosts that verified all four unsigned pair loads may serve a Reliance.bin above 256 rows.
 bool synthesize_vfs_file(const VfsOverlayPlan& plan,
                          const std::string& vpath,
                          const ReadVirtualFileFn& read_base_file,
                          std::vector<uint8_t>& out,
                          std::string* err = nullptr,
                          std::vector<std::string>* notes = nullptr,
-                         size_t skill_row_limit = 0);
+                         size_t skill_row_limit = 0,
+                         bool unsigned_reliance_pairs = false);
 
 }  // namespace fefw_foundation

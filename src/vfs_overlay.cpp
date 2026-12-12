@@ -1957,7 +1957,8 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
                          std::vector<uint8_t>& out,
                          std::string* err,
                          std::vector<std::string>* notes,
-                         size_t skill_row_limit) {
+                         size_t skill_row_limit,
+                         bool unsigned_reliance_pairs) {
     out.clear();
     if (!plan.impl || !plan.targets(vpath)) return false;
     const auto& I = *plan.impl;
@@ -2097,6 +2098,24 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
         }
     }
 
+    // Every i < j in sheet 0 gets a 16-bit index, including pairs with no support conversation.
+    // C(256,2) = 32640, C(257,2) = 32896. With unsigned loads C(362,2) = 65341 still fits.
+    const bool reliance = vpath == "/GameData/Reliance.bin";
+    auto check_reliance = [&](const std::vector<GameTable>& sheets) {
+        const size_t limit = unsigned_reliance_pairs ? 362 : 256;
+        if (sheets.empty() || sheets[0].fields.empty()) {
+            if (err) *err = "Cannot read Reliance.bin sheet 0";
+        } else if (sheets[0].rows.size() > limit) {
+            if (err) *err = "Reliance.bin rows (" + std::to_string(sheets[0].rows.size()) +
+                            ") exceed the " + std::to_string(limit) + "-row limit " +
+                            (unsigned_reliance_pairs ? "for 16-bit pair indices" : "without the unsigned pair patch");
+        } else {
+            return true;
+        }
+        out.clear();
+        return false;
+    };
+
     // 4. generic table patches (Item.bin, Person.bin, ...), on top of Stage 0-3 when they share a file
     if (auto it = I.custom_table_patches.find(vpath); it != I.custom_table_patches.end()) {
         std::vector<uint8_t> base;
@@ -2118,8 +2137,19 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
                 }
             }
             if (track_skill_rows && !sheets.empty()) skill_total_rows = sheets[0].rows.size();
+            if (reliance && !check_reliance(sheets)) return false;
             out = GameTable::write_sheets(sheets);
             have = true;
+        } else if (reliance) {
+            out.clear();
+            return false;
+        }
+    } else if (reliance && have) {
+        // A Stage-0 alias or delta can supply the entire table without any table_patches.
+        std::vector<GameTable> sheets;
+        if (!GameTable::read_sheets(out, sheets, true, err) || !check_reliance(sheets)) {
+            out.clear();
+            return false;
         }
     }
 

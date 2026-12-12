@@ -15,6 +15,7 @@
 
 #include "fefw_foundation/plugin_api.h"
 #include "fefw_foundation/plugin_host_core.h"
+#include "fefw_foundation/reliance.h"
 #include "fefw_foundation/version.h"
 #include "fefw_game_offsets.h"
 #include "nx_dynpatch.h"
@@ -624,6 +625,15 @@ void fefw_nx::note_game_file(const char* vpath) {
     memcpy(tmp, lang, n);
     memcpy(g_language, tmp, sizeof(g_language));  // whole-buffer copy: readers never see a half-written code
     log("game language: %s", g_language);
+}
+
+bool fefw_nx::reliance_patch_active() {
+#ifdef FEFW_RELIANCE_LOADS
+    constexpr fefw_foundation::RelianceLoad loads[] = {FEFW_RELIANCE_LOADS};
+    return fefw_foundation::unsigned_reliance_loads(main_base(), loads, is_readable);
+#else
+    return false;
+#endif
 }
 
 size_t fefw_nx::probed_skill_row_limit() {

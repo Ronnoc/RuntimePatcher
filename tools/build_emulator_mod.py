@@ -105,7 +105,7 @@ LOADER = "nro"
 #   "hybrid"  = default: static IPS stubs for profile runtime hooks (e.g. 6 menu sites) + dynamic runtime code
 #               patching (Route B, up to 262,144 plugin sites). Works out of the box on emulators (Eden/Citron/Ryujinx)
 #               without exefs/main.npdm; strict KAC kernels (Atmosphere) can opt in via --with-npdm / npdm_patcher.
-#   "dynamic" = pure Route B dynamic code patching (PLT-only IPS, 0 static mid-hooks)
+#   "dynamic" = pure Route B dynamic code patching (0 static mid-hooks)
 #   "static"  = legacy IPS mid-hook stubs in main's .text tail (<= 144 hooks)
 HOOK_MODE = "hybrid"
 NPDM_PATH = None                # optional explicit path to vanilla main.npdm (opt-in for Atmosphere / strict KAC)
@@ -693,6 +693,9 @@ def generate_headers():
     ]
     for k, v in sorted(PROFILE["game"].items()):
         game_lines.append(f"#define FEFW_GAME_{k} 0x{v:x}ull")
+    patches = game_profile.reliance_patches(PROFILE)
+    if patches:
+        game_lines.append(game_profile.reliance_header(patches).rstrip())
     names = "".join(f'"{name}", ' for name, _va, _insn in PROFILE["mid_hooks"])
     sites = "".join(f'{{"{name}", 0x{va:x}ull, 0x{insn:x}u}}, ' for name, va, insn in PROFILE["mid_hooks"])
     fb_plugins = "".join(f'"{name}", ' for name in PROFILE.get("static_fallback_plugins", []))
@@ -826,7 +829,7 @@ def build_foundation(jobs: int):
                     "on your dumped vanilla main.npdm to generate exefs/main.npdm.\n"
                 )
                 f.write(f"FEFW RuntimePatcher {VERSION} (NRO loader, dynamic hook mode)\n"
-                        "exefs/<main build id>.ips redirects only main's 8 nn::fs / nn::hid PLT entries to the\n"
+                        "exefs/<main build id>.ips redirects main's 8 nn::fs / nn::hid PLT entries to the\n"
                         "unified bootstrap in exefs/subsdk9. " + npdm_note +
                         "Required by every FEFW mod; enable it in the emulator's add-on list.\n")
             else:
@@ -837,6 +840,10 @@ def build_foundation(jobs: int):
         return nro
     out_nso = os.path.join(pkg, "exefs", MODULE_NAME)
     nso_tool.cmd_elf2nso(argparse.Namespace(elf=out_elf, out=out_nso))
+    records = nro_bootstrap.reliance_records(PROFILE)
+    if records:
+        with open(os.path.join(pkg, "exefs", PROFILE["main"]["build_id"] + ".ips"), "wb") as f:
+            f.write(nro_bootstrap.ips32(records))
     fefw_version.write_version_json(os.path.join(pkg, "version.json"), FOUNDATION_DIR, "switch",
                                      {"profile_sha256": game_profile.fingerprint(PROFILE)} if PROFILE else None)
     with open(os.path.join(pkg, "README.txt"), "w", encoding="utf-8") as f:
@@ -1360,8 +1367,8 @@ def deploy(packages, jobs: int = None):
         )
         if FOUNDATION_PKG in packages:
             note_loader_switch(load)
+        check_main_ips_overlap(load)
         if LOADER != "static":
-            check_main_ips_overlap(load)
             check_main_npdm_overlap(load)
 
 
@@ -1420,7 +1427,7 @@ def main():
     ap.add_argument("--hook-mode", choices=["hybrid", "dynamic", "static"], default="hybrid",
                     help="hybrid (default): static IPS for core runtime menu hooks + dynamic runtime code patching "
                          "for all plugin hooks (up to 262,144 sites; works on emulators without main.npdm); "
-                         "dynamic: PLT-only IPS + all hooks dynamic; "
+                         "dynamic: PLT redirects + all hooks dynamic; "
                          "static: legacy IPS-only mid-hooks (<= 144 hooks)")
     ap.add_argument("--with-npdm", action="store_true",
                     help="bundle KAC-patched exefs/main.npdm from <game-exefs>/main.npdm (only needed for strict KAC kernels like Atmosphere)")

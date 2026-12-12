@@ -5,6 +5,7 @@ A profile is JSON with:
   main        build id, .text size, rodata VA, GOT / PLT entries of the redirected imports, malloc
   sdk         MOD0 offset + offsets of the sdk exports the runtime calls before nn::ro binds it
   mid_hooks   [[export name, main offset, original instruction], ...]   (from the hooks file)
+  reliance_pair_loads   optional [[main offset, original LDRSH], ...] for the support pair index fix
   game        {NAME: value}: main-relative addresses / sizes used by nx/src (FEFW_GAME_<NAME> macros)
   exports     {symbol: module} for the symbols the runtime / plugins import (link check without game files)
 
@@ -56,7 +57,68 @@ def load_hooks(path):
     }
     if raw_fb:
         out["static_fallback_plugins"] = list(dict.fromkeys(raw_fb))
+    if "reliance_pair_loads" in h:
+        out["reliance_pair_loads"] = [[_hex(e["va"]), _hex(e["insn"])] for e in h["reliance_pair_loads"]]
     return out
+
+
+def reliance_patches(profile, image=None):
+    """Return all four (main offset, LDRH) pairs or none for an older profile."""
+    if "reliance_pair_loads" not in profile:
+        return []
+    loads = profile["reliance_pair_loads"]
+    main = profile["main"]
+    if not isinstance(loads, list) or len(loads) != 4 or len({va for va, _ in loads}) != 4:
+        raise SystemExit("[!] reliance_pair_loads needs four distinct sites")
+    if not re.fullmatch(r"[0-9a-fA-F]{64}", main["build_id"]):
+        raise SystemExit("[!] Reliance patch needs main.build_id")
+    reserved = set(main["plt"].values()) | {va for _, va, _ in profile["mid_hooks"]}
+    patches = []
+    for va, insn in loads:
+        if va % 4 or not 0 < va <= main["text_size"] - 4 or va in reserved:
+            raise SystemExit("[!] invalid or conflicting Reliance load site")
+        # LDRSH Wt, [Xn, #imm] -> LDRH Wt, [Xn, #imm]. Only opc<1> changes.
+        if not 0 <= insn <= 0xffffffff or insn & 0xffc00000 != 0x79c00000:
+            raise SystemExit("[!] expected an immediate LDRSH to a W register")
+        if image is not None and struct.unpack_from("<I", image, va)[0] != insn:
+            raise SystemExit("[!] Reliance load does not match main (other game build?)")
+        patches.append((va, insn & ~(1 << 23)))
+    return patches
+
+
+def reliance_header(patches):
+    if not patches:
+        return ""
+    sites = ", ".join(f"{{0x{va:x}u, 0x{word:x}u}}" for va, word in patches)
+    return f"#define FEFW_RELIANCE_LOADS {sites}\n"
+
+
+def write_pc_profile(profile, directory):
+    """The launcher patches main before lifting. Request inline sites as evidence of a fresh Set up."""
+    patches = reliance_patches(profile)
+    os.makedirs(directory, exist_ok=True)
+    header = reliance_header(patches)
+    if patches:
+        bid = profile["main"]["build_id"].lower()
+        base = profile["game"].get("PC_MAIN_BASE")
+        if not base or base % 4 or not 0 < base < (1 << 64) - profile["main"]["text_size"]:
+            raise SystemExit("[!] PC Reliance patch needs game.PC_MAIN_BASE")
+        header += f'#define FEFW_RELIANCE_BUILD_ID "{bid}"\n'
+        with open(os.path.join(directory, "reliance.pchtxt"), "w", encoding="ascii", newline="\n") as f:
+            f.write(f"@nsobid-{bid}\n@flag offset_shift 0x100\n@enabled\n")
+            for va, word in patches:
+                f.write(f"{va:08X} {struct.pack('<I', word).hex().upper()}\n")
+        with open(os.path.join(directory, "reliance.sites"), "w", encoding="ascii", newline="\n") as f:
+            f.write(f"@nsobid {bid}\n")
+            for va, _ in patches:
+                f.write(f"inline 0x{base + va + 4:x}\n")
+    else:
+        for name in ("reliance.pchtxt", "reliance.sites"):
+            path = os.path.join(directory, name)
+            if os.path.isfile(path):
+                os.remove(path)
+    with open(os.path.join(directory, "fefw_pc_profile.h"), "w", encoding="ascii") as f:
+        f.write("// Generated from the game profile. Do not edit.\n#pragma once\n" + header)
 
 
 def all_exports(exefs):
@@ -75,7 +137,7 @@ def from_exefs(exefs, hooks, sdk_symbols):
     """Builds a profile (without `exports`) from the game exefs and a loaded hooks file."""
     import nro_bootstrap
 
-    main = nro_bootstrap.analyze_main(os.path.join(exefs, "main"), hooks["mid_hooks"])
+    main = nro_bootstrap.analyze_main(os.path.join(exefs, "main"), hooks)
     img = nso_tool.load_nso_image(os.path.join(exefs, "sdk"))
     found = {n: v for n, d, v, _i in nso_tool.dynamic_symbols(img) if d}
     missing = [n for n in sdk_symbols if n not in found]
@@ -92,6 +154,8 @@ def from_exefs(exefs, hooks, sdk_symbols):
     }
     if hooks.get("static_fallback_plugins"):
         prof["static_fallback_plugins"] = list(hooks["static_fallback_plugins"])
+    if "reliance_pair_loads" in hooks:
+        prof["reliance_pair_loads"] = hooks["reliance_pair_loads"]
     return prof
 
 
@@ -136,8 +200,15 @@ def main():
     c.add_argument("profile")
     h = sub.add_parser("hash", help="print the profile fingerprint recorded as profile_sha256 in version.json")
     h.add_argument("profile", help="profile file or encoded text")
+    pc = sub.add_parser("pc", help="generate PC patch files and the DLL header")
+    pc.add_argument("directory")
+    pc.add_argument("--profile", default=os.environ.get("FEFW_GAME_PROFILE"))
     args = ap.parse_args()
-    if args.cmd == "hash":
+    if args.cmd == "pc":
+        if not args.profile:
+            ap.error("pass --profile or set FEFW_GAME_PROFILE")
+        write_pc_profile(load(args.profile), args.directory)
+    elif args.cmd == "hash":
         print(fingerprint(load(args.profile)))
     else:
         print(encode(load(args.profile)))

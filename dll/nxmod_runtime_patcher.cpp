@@ -7,6 +7,7 @@
 //     dispatcher, frame tick, and guest-call context) so code-plugin DLLs do not duplicate the host or use IPC.
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <cstdarg>
 #include <cstddef>
@@ -20,10 +21,14 @@
 #include <vector>
 
 #include "fefw_foundation/plugin_host_core.h"
+#include "fefw_foundation/reliance.h"
 #include "fefw_foundation/vfs_overlay.h"
 #include "fefw_foundation/version.h"
 #include "nxmod_abi.h"
 #include "nxmod_host_abi.h"
+#ifdef FEFW_PC_PROFILE
+#include "fefw_pc_profile.h"
+#endif
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -130,6 +135,7 @@ bool host_list(const std::string& dir, std::vector<fefw_foundation::HostDirEntry
 #endif
 
 size_t probed_skill_row_limit();
+bool reliance_patch_active();
 
 void on_edit(const NxModFile* file, void* user) {
     const std::string& vpath = *static_cast<const std::string*>(user);
@@ -149,7 +155,9 @@ void on_edit(const NxModFile* file, void* user) {
     std::string err;
     std::vector<std::string> notes;
     const size_t skill_limit = (vpath == "/GameData/Skill.bin") ? probed_skill_row_limit() : 0u;
-    if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, out, &err, &notes, skill_limit)) {
+    const bool unsigned_pairs = vpath == "/GameData/Reliance.bin" && reliance_patch_active();
+    if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, out, &err, &notes, skill_limit,
+                                             unsigned_pairs)) {
         file->replace(file, out.data(), out.size());
         if (g_plan->is_bulk_target(vpath)) {
             g_bulk_patched_count.fetch_add(1, std::memory_order_relaxed);
@@ -356,6 +364,7 @@ std::vector<StoredSite> g_sites;
 
 bool g_lifted_sites_attempted = false;
 bool g_lifted_sites_loaded = false;
+std::string g_lifted_build_id;
 std::vector<uint64_t> g_lifted_inline;
 std::vector<uint64_t> g_lifted_mid;
 std::vector<uint64_t> g_lifted_entry;
@@ -408,6 +417,13 @@ void load_lifted_sites(const NxModApi* nx_api) {
         while (*p == ' ' || *p == '\t') ++p;
         if (!*p) continue;
 
+        if (std::strcmp(tok1, "@nsobid") == 0) {
+            g_lifted_build_id.assign(p, std::strcspn(p, " \t\r\n"));
+            // The launcher writes the 20-byte ID without the NSO header's zero padding.
+            if (g_lifted_build_id.size() == 40) g_lifted_build_id.resize(64, '0');
+            for (char& ch : g_lifted_build_id) ch = static_cast<char>(std::tolower(static_cast<unsigned char>(ch)));
+            continue;
+        }
         char* endp = nullptr;
         unsigned long long va = std::strtoull(p, &endp, 16);
         if (endp == p) continue;
@@ -445,6 +461,21 @@ bool is_site_lifted(uint64_t addr, int kind) {
         return false;
     }
     return g_host_nx && g_host_nx->is_function && g_host_nx->is_function(addr) != 0;
+}
+
+// File edits can precede nxmod_init and plugin attachment. Use the early API and the launcher's
+// lifted site table to distinguish a fresh Set up from a new guest image with stale host code.
+bool reliance_patch_active() {
+#ifdef FEFW_RELIANCE_LOADS
+    load_lifted_sites(g_api);
+    if (g_lifted_build_id != FEFW_RELIANCE_BUILD_ID || !g_api->is_mapped) return false;
+    constexpr fefw_foundation::RelianceLoad loads[] = {FEFW_RELIANCE_LOADS};
+    return fefw_foundation::unsigned_reliance_loads(g_api->main_base, loads, [](uintptr_t addr, size_t size) {
+        return is_site_lifted(addr + 4, FEFW_SITE_KIND_INLINE) && g_api->is_mapped(addr, size);
+    });
+#else
+    return false;
+#endif
 }
 
 struct MidSiteSlot {
