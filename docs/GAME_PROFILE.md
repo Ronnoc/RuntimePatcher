@@ -76,6 +76,36 @@ the redirected imports, `malloc`, and the sdk symbol offsets) is read from the g
 not store or depend on a fixed `main -> subsdk9` distance, so extra `subsdk3..8` modules in a player's `exefs/`
 cannot shift or break boot. A profile saved before `main.slot_va` existed must be rebuilt from the game exefs.
 
+## Reliance pair indices
+
+The game stores one 16-bit index per unordered pair of rows in sheet 0 of `Reliance.bin`. At 257 rows some
+indices exceed 32,767. Four signed halfword loads can then turn a valid index into a negative one during
+post-battle support processing. Reading the same halfwords unsigned allows 362 rows (65,341 pairs).
+363 rows would require 65,703 pairs. The patch leaves the table layout, IDs and save format unchanged.
+
+To enable the fix, add `reliance_pair_loads` to the private hooks file alongside `mid_hooks`. Supply four
+`{"va": "0x...", "insn": "0x..."}` entries with the main-relative offsets and original `LDRSH Wt` words.
+On 1.1.1, look for the four loads of the pair index that spill it as a 32-bit argument to the same lookup
+function. Three sites call it directly and one branches to a shared call. Verify the callers against your dump.
+For PC packages also set `game.PC_MAIN_BASE` to the guest base the launcher uses for `main`.
+
+Rebuild from the game exefs and refresh the saved profile below. The build checks all four original words
+and changes only the sign extension. Both Switch loaders include the replacements in the build-ID IPS,
+independently of the mid-hook mode. The PC release workflow generates the matching DLL header and launcher
+files. For a local PC build, use the saved profile from the NRO build.
+
+```
+python tools/game_profile.py pc build/pc --profile build/nx/game_profile.json
+cmake -S . -B build/host -A x64 -DFEFW_PC_PROFILE_DIR=build/pc
+cmake --build build/host --config Release --target fefw_runtime_patcher
+```
+
+Install `build/pc/reliance.pchtxt` and `build/pc/reliance.sites` next to the DLL in `exefs/` and run **Set up**.
+The launcher applies the patch before lifting. The DLL checks the build ID and the four inline sites just after
+the loads in the launcher's site table. Both hosts check all four mapped instructions before accepting more
+than 256 rows. Older profiles still build with the 256-row limit. Above the active limit the overlay logs the
+error and leaves the base file in place, so reduce the mod list or fix the installation before playing.
+
 ## Saving a profile for CI
 
 A local build with `--game-exefs` + `--hooks` writes `build/nx/game_profile.json`. It also records which game

@@ -97,8 +97,8 @@ python tools/build_emulator_mod.py all --deploy   # build foundation (NRO loader
     `fefw_npdm_patcher` / `tools/npdm_patcher.py` on your own dumped vanilla `main.npdm`. If `dynpatch` is
     unavailable on a strict kernel, data mods, the Options > Mods menu, and any plugin listed in
     `static_fallback_plugins` still work while remaining dynamic code plugins are skipped cleanly.
-  - `--hook-mode dynamic`: `exefs/<main build id>.ips` redirects **only** the 8 PLT entries (320 bytes, zero static
-    mid-hook IPS collisions) and installs all hooks dynamically at runtime (no `main.npdm` needed on emulators;
+  - `--hook-mode dynamic`: `exefs/<main build id>.ips` redirects the 8 PLT entries and leaves all mid-hooks
+    to be installed dynamically at runtime (no `main.npdm` needed on emulators;
     requires KAC-patched `exefs/main.npdm` on Atmosphere).
   - `--hook-mode static`: legacy IPS-only mode (up to 144 static mid-hook sites in `main`'s `.text` tail cave; no
     dynamic SVCs or `main.npdm` required on any target).
@@ -153,7 +153,8 @@ configure with `-DFEFW_REQUIRE_PORTABLE_X64=OFF`.
 Install it as `<mods>/FEFW_RuntimePatcher/exefs/fefw_runtime_patcher.dll` and put the class mods beside it as usual
 (`<mods>/<mod>/romfs/GameData/Classes/<id>.json`, or legacy `.delta` / `manifest.json`). At load it scans every
 installed mod's `romfs/` and registers a file edit for each file the mods patch; the runtime hands over each file as
-it stands (the game's or another RomFS mod's) and serves the patched bytes. No game profile is needed.
+it stands (the game's or another RomFS mod's) and serves the patched bytes. The base DLL needs no game profile.
+For more than 256 support rows, see [Reliance pair indices](docs/GAME_PROFILE.md#reliance-pair-indices).
 Native plugins (`romfs/fefw/plugins/*.nro`) are Switch code and are not loaded on PC.
 PC code plugins attach to the singleton `FefwApi` host via `fefw_nxmod_host_attach` (see
 [`docs/PLUGIN_ABI.md`](docs/PLUGIN_ABI.md)). Standalone PC DLLs that call `NxModApi` directly do not depend on

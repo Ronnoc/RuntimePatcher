@@ -16,6 +16,7 @@ import os
 import struct
 import subprocess
 
+import game_profile
 import nso_tool
 
 FS_IMPORTS = [
@@ -74,7 +75,7 @@ def _dyn_tags(img):
         tags.setdefault(t, v)
 
 
-def analyze_main(main_path, mid_hooks):
+def analyze_main(main_path, hooks):
     raw = open(main_path, "rb").read()
     img = nso_tool.load_nso_image(main_path)
     text_size = struct.unpack_from("<I", raw, 0x18)[0]
@@ -121,7 +122,7 @@ def analyze_main(main_path, mid_hooks):
     if len(plt) != len(PLT_IMPORTS):
         raise SystemExit(f"[!] PLT stubs not found for: {[n for n in PLT_IMPORTS if n not in plt]}")
 
-    for name, va, insn in mid_hooks:
+    for name, va, insn in hooks["mid_hooks"]:
         cur = struct.unpack_from("<I", img, va)[0]
         if cur != insn:
             raise SystemExit(f"[!] mid hook {name}: main+0x{va:x} is {cur:08x}, expected {insn:08x} (other game build?)")
@@ -141,7 +142,7 @@ def analyze_main(main_path, mid_hooks):
     slot_va = (bss_end + 0xF) & ~0xF
     if slot_va + 16 > rw_end:
         raise SystemExit(f"[!] main: no 16-byte .bss tail slot (bss_end=0x{bss_end:x}, rw_end=0x{rw_end:x})")
-    return {
+    main = {
         "build_id": build_id,
         "text_size": text_size,
         "text_pages": text_pages,
@@ -152,6 +153,8 @@ def analyze_main(main_path, mid_hooks):
         "plt": plt,
         "malloc": malloc,
     }
+    game_profile.reliance_patches(dict(hooks, main=main), img)
+    return main
 
 
 def _nso_extent(path):
@@ -407,15 +410,24 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents", hook_mode="hyb
         records.append((va, struct.pack("<I", _enc_b(va, mid_stub_vas[k]))))
     records.append((cave_va, cave_bytes))
 
+    records.extend(reliance_records(profile))
+    print(f"[+] NRO bootstrap ({hook_mode}): layout-independent (main cave 0x{cave_va:x}+0x{len(cave_bytes):x}/0x{cave_end - cave_va:x}, "
+          f"slot 0x{slot_va:x}), {len(PLT_IMPORTS)} PLT redirects, {len(mid_hooks)} static mid hooks")
+    return m["build_id"], ips32(records), records, nso_path
+
+
+def reliance_records(profile):
+    return [(va, struct.pack("<I", word)) for va, word in game_profile.reliance_patches(profile)]
+
+
+def ips32(records):
     ips = bytearray(b"IPS32")
     for va, data in records:
         for k in range(0, len(data), 0xFFFF):
             chunk = data[k:k + 0xFFFF]
             ips += struct.pack(">IH", va + 0x100 + k, len(chunk)) + chunk
     ips += b"EEOF"
-    print(f"[+] NRO bootstrap ({hook_mode}): layout-independent (main cave 0x{cave_va:x}+0x{len(cave_bytes):x}/0x{cave_end - cave_va:x}, "
-          f"slot 0x{slot_va:x}), {len(PLT_IMPORTS)} PLT redirects, {len(mid_hooks)} static mid hooks")
-    return m["build_id"], bytes(ips), records, nso_path
+    return bytes(ips)
 
 
 def ips_ranges(path):

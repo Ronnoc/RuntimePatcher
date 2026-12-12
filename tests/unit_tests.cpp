@@ -11,6 +11,7 @@
 #include "fefw_foundation/game_table.h"
 #include "fefw_foundation/msbt_patcher.h"
 #include "fefw_foundation/plugin_host_core.h"
+#include "fefw_foundation/reliance.h"
 #include "fefw_foundation/vfs_overlay.h"
 #include "fefw_foundation/version.h"
 
@@ -1046,6 +1047,78 @@ void test_zstd_deltas() {
 
     CHECK(synthesize_vfs_file(plan, "/Data/B.bin", read_base, synth_bin, &err));
     CHECK(synth_bin == target_raw);
+}
+
+static void test_reliance_pair_indices() {
+    uint32_t code[] = {1, 2, 3, 4};
+    const uintptr_t base = reinterpret_cast<uintptr_t>(code);
+    const RelianceLoad sites[] = {{0, 1}, {4, 2}, {8, 3}, {12, 4}};
+    auto readable = [](uintptr_t, size_t) { return true; };
+    CHECK(unsigned_reliance_loads(base, sites, readable));
+    CHECK(!unsigned_reliance_loads(0, sites, readable));
+    CHECK(!unsigned_reliance_loads(base, sites, [=](uintptr_t addr, size_t) { return addr != base + 8; }));
+    for (auto& word : code) {
+        ++word;
+        CHECK(!unsigned_reliance_loads(base, sites, readable));
+        --word;
+    }
+
+    const std::string path = "/GameData/Reliance.bin";
+    std::string manifest = R"({"id":"support","table_patches":{"/GameData/Reliance.bin":[
+        {"op":"APPEND_ROW","sheet":0,"key":"RID_New","clone_from":"UID_A","columns":{"0":"RID_New"}}
+    ]}})";
+    HostFs fs;
+    fs.list_dir = [](const std::string& dir, std::vector<HostDirEntry>& out) {
+        if (dir != "/m/GameData/Classes") return false;
+        out = {{"support.json", false}};
+        return true;
+    };
+    fs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+        if (p != "/m/GameData/Classes/support.json") return false;
+        out.assign(manifest.begin(), manifest.end());
+        return true;
+    };
+    auto table = [](size_t rows) {
+        GameTable t = make_table();
+        while (t.rows.size() < rows) {
+            TableRow r = t.rows[0];
+            r.index = static_cast<int>(t.rows.size());
+            r.key = "RID_" + std::to_string(r.index);
+            r.values[0] = TableValue::make_string(r.key);
+            t.rows.push_back(std::move(r));
+        }
+        return t;
+    };
+    VfsOverlayPlan plan;
+    CHECK(plan_vfs_overlays({"/m"}, fs, plan));
+    std::vector<uint8_t> input, out;
+    auto read = [&](const std::string&, std::vector<uint8_t>& dst) { dst = input; return true; };
+    std::string err;
+    for (size_t total : {256, 257, 327, 362, 363}) {
+        input = GameTable::write_sheets({table(total - 1)});
+        CHECK(synthesize_vfs_file(plan, path, read, out, &err) == (total <= 256));
+        if (total > 256) CHECK(out.empty() && err.find("256") != std::string::npos);
+        CHECK(synthesize_vfs_file(plan, path, read, out, &err, nullptr, 0, true) == (total <= 362));
+        if (total <= 362) {
+            std::vector<GameTable> sheets;
+            CHECK(GameTable::read_sheets(out, sheets, true));
+            CHECK(!sheets.empty() && sheets[0].rows.size() == total && sheets[0].rows.back().key == "RID_New");
+        } else {
+            CHECK(out.empty() && err.find("362") != std::string::npos);
+        }
+    }
+
+    manifest = R"({"id":"alias","file_aliases":{"/GameData/Reliance.bin":"/GameData/Other.bin"}})";
+    VfsOverlayPlan alias;
+    CHECK(plan_vfs_overlays({"/m"}, fs, alias));
+    GameTable other = table(400);
+    other.name = "Other";
+    input = GameTable::write_sheets({make_table(), other});
+    CHECK(synthesize_vfs_file(alias, path, read, out) && out == input);
+    input = GameTable::write_sheets({other});
+    CHECK(!synthesize_vfs_file(alias, path, read, out, nullptr, nullptr, 0, true) && out.empty());
+    input.clear();
+    CHECK(!synthesize_vfs_file(alias, path, read, out));
 }
 
 static void test_skill_row_range_notes() {
@@ -3028,6 +3101,7 @@ int main() {
     test_bntx_padded_string_table_fallback();
     test_voice_index_patches();
     test_zstd_deltas();
+    test_reliance_pair_indices();
     test_skill_row_range_notes();
     test_validate_vfs_path();
     test_blob_store();

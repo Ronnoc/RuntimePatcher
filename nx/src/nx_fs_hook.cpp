@@ -419,7 +419,9 @@ SynthFile* acquire_synth(const std::string& mount, const std::string& vpath) {
         std::string err;
         std::vector<std::string> notes;
         const size_t skill_limit = (vpath == "/GameData/Skill.bin") ? fefw_nx::probed_skill_row_limit() : 0u;
-        if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, nf->data, &err, &notes, skill_limit)) {
+        const bool unsigned_pairs = vpath == "/GameData/Reliance.bin" && fefw_nx::reliance_patch_active();
+        if (fefw_foundation::synthesize_vfs_file(*g_plan, vpath, read_base, nf->data, &err, &notes, skill_limit,
+                                                 unsigned_pairs)) {
             f = nf;
             (*g_live)[vpath] = f;
             g_live_bytes += f->data.size();

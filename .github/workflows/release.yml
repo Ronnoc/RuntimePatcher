@@ -63,9 +63,14 @@ jobs:
         with:
           python-version: "3.12"
 
+      - name: Generate PC profile
+        env:
+          FEFW_GAME_PROFILE: ${{ secrets.FEFW_GAME_PROFILE }}
+        run: python tools/game_profile.py pc build/pc
+
       - name: Unit tests
         run: |
-          cmake -S . -B build/host
+          cmake -S . -B build/host -DFEFW_PC_PROFILE_DIR=build/pc
           cmake --build build/host --config Release --parallel
           ctest --test-dir build/host -C Release --output-on-failure
 
@@ -116,6 +121,9 @@ jobs:
           pc="pc/FEFW_RuntimePatcher"
           mkdir -p "$pc/exefs"
           cp build/host/Release/fefw_runtime_patcher.dll "$pc/exefs/"
+          if [ -f build/pc/reliance.pchtxt ]; then
+            cp build/pc/reliance.pchtxt build/pc/reliance.sites "$pc/exefs/"
+          fi
           cp build/host/Release/version.json LICENSE LEGAL.md THIRD_PARTY_NOTICES.md "$pc/"
           (cd pc && 7z a -tzip "$GITHUB_WORKSPACE/FEFW_RuntimePatcher-pc-$VERSION.zip" FEFW_RuntimePatcher > /dev/null)
           git archive --format=zip --prefix="RuntimePatcher-$VERSION/" -o "RuntimePatcher-$VERSION-src.zip" HEAD

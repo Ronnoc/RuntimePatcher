@@ -63,6 +63,7 @@ jobs:
           python tools/nso_tool.py --help > /dev/null
           python tools/npdm_patcher.py --help > /dev/null
           python tests/test_npdm_patcher.py
+          python tests/test_reliance.py
       - name: Version tool
         run: |
           python tests/test_fefw_version.py
