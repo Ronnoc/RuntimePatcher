@@ -9,6 +9,9 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+- Raised `SettingsStore::kMaxEntries` from 64 to 256 and logged a warning when the store overflows.
+- Rebuilt the Switch/emulator release against the updated static-fallback game profile.
+
 ## [0.7.1]
 
 - Rebuilt the Switch/emulator release against the updated static-fallback game profile.
