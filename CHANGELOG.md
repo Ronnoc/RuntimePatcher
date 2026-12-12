@@ -9,6 +9,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+## [0.7.3]
+
 - Fixed a post-battle crash when merged `Reliance.bin` tables exceed 256 support rows. With the four pair
   loads in the game profile, PC and Switch now support up to 362 rows. The overlay rejects tables above the
   verified limit. On PC, run **Set up** after installing the updated package.
