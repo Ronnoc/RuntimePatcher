@@ -24,6 +24,9 @@ Key consequences:
   Whenever you update the PC recompilation engine or add/update any mod that ships a `.sites` file, re-run **Set up**
   so all required hook sites are lifted. If a hook site is missing from the lifted executable, `hook_mid` /
   `hook_entry` / `hook_inline` (and `register_mid_hook_at`) will return `0` for that site.
+- **The list of lifted sites is read from the folder of the game executable:** `<executable name>.sites`, then
+  `<game id>.sites`, then `ObeliskChamber.sites`. Without one of them every `inline` hook returns `0`, and the log
+  names the paths that were tried.
 - **No Switch `.ips` files on PC:** keep `<mods>/FEFW_RuntimePatcher/exefs/` free of Switch `.ips` patches when
   running on PC recompilation runtimes.
 
