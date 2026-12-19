@@ -21,6 +21,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 - `version.json` of the Switch package lists the supported versions in `game_build_ids`.
 - Fixed inline hooks and the unsigned `Reliance.bin` pairs on ObeliskChamber. The PC DLL only looked for the lifted
   site list as `<game id>.sites`; it now also finds `<executable name>.sites` and `ObeliskChamber.sites`.
+- The PC DLL now recognises the game version from its code when the lifted site list has no `@nsobid` line, as on
+  EmblemWeave. Before, `Reliance.bin` was limited to 256 rows there and plugins assumed the first version they support.
 
 ## [0.7.3]
 

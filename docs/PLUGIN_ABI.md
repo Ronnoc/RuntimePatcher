@@ -26,7 +26,8 @@ Key consequences:
   `hook_entry` / `hook_inline` (and `register_mid_hook_at`) will return `0` for that site.
 - **The list of lifted sites is read from the folder of the game executable:** `<executable name>.sites`, then
   `<game id>.sites`, then `ObeliskChamber.sites`. Without one of them every `inline` hook returns `0`, and the log
-  names the paths that were tried.
+  names the paths that were tried. `get_main_build_id` returns the list's `@nsobid`; if the list has none, a DLL built
+  with the `reliance_pair_loads` of a game profile tells the version from the game code.
 - **No Switch `.ips` files on PC:** keep `<mods>/FEFW_RuntimePatcher/exefs/` free of Switch `.ips` patches when
   running on PC recompilation runtimes.
 

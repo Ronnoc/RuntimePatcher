@@ -456,6 +456,31 @@ void load_lifted_sites(const NxModApi* nx_api) {
          g_lifted_inline.size(), g_lifted_mid.size(), g_lifted_entry.size());
 }
 
+#if defined(FEFW_RELIANCE_PROFILES)
+#define FEFW_HAS_RELIANCE_PROFILES
+constexpr fefw_foundation::RelianceProfile kRelianceProfiles[] = {FEFW_RELIANCE_PROFILES};
+#elif defined(FEFW_RELIANCE_LOADS)
+#define FEFW_HAS_RELIANCE_PROFILES
+constexpr fefw_foundation::RelianceProfile kRelianceProfiles[] = {{FEFW_RELIANCE_BUILD_ID, {FEFW_RELIANCE_LOADS}}};
+#endif
+
+// The build ID of the running main: the list's @nsobid line or, for launchers that do not write one, the game version
+// whose instructions are mapped. Empty when neither is known (yet).
+const std::string& main_build_id(const NxModApi* nx_api) {
+#if defined(FEFW_HAS_RELIANCE_PROFILES)
+    if (g_lifted_build_id.empty() && nx_api && nx_api->is_mapped) {
+        const char* id = fefw_foundation::identify_build(
+            nx_api->main_base, kRelianceProfiles,
+            [nx_api](uintptr_t addr, size_t size) { return nx_api->is_mapped(addr, size) != 0; });
+        if (id) {
+            g_lifted_build_id = id;
+            logf(2, "the lifted site list names no build ID; the game code is %.16s", id);
+        }
+    }
+#endif
+    return g_lifted_build_id;
+}
+
 bool is_site_lifted(uint64_t addr, int kind) {
     if (kind == FEFW_SITE_KIND_INLINE) {
         if (!g_lifted_sites_loaded) return false;
@@ -472,32 +497,19 @@ bool is_site_lifted(uint64_t addr, int kind) {
 // File edits can precede nxmod_init and plugin attachment. Use the early API and the launcher's
 // lifted site table to distinguish a fresh Set up from a new guest image with stale host code.
 bool reliance_patch_active() {
-#if defined(FEFW_RELIANCE_PROFILES)
+#if defined(FEFW_HAS_RELIANCE_PROFILES)
     load_lifted_sites(g_api);
-    if (g_lifted_build_id.empty() || !g_api->is_mapped) return false;
-    struct RelianceProfileEntry {
-        const char* build_id;
-        fefw_foundation::RelianceLoad loads[4];
-    };
-    static constexpr RelianceProfileEntry kProfiles[] = {FEFW_RELIANCE_PROFILES};
-    for (const auto& p : kProfiles) {
-        if (g_lifted_build_id == p.build_id) {
+    if (!g_api->is_mapped) return false;
+    const std::string& id = main_build_id(g_api);
+    for (const auto& p : kRelianceProfiles) {
+        if (id == p.build_id) {
             return fefw_foundation::unsigned_reliance_loads(g_api->main_base, p.loads, [](uintptr_t addr, size_t size) {
                 return is_site_lifted(addr + 4, FEFW_SITE_KIND_INLINE) && g_api->is_mapped(addr, size);
             });
         }
     }
-    return false;
-#elif defined(FEFW_RELIANCE_LOADS)
-    load_lifted_sites(g_api);
-    if (g_lifted_build_id != FEFW_RELIANCE_BUILD_ID || !g_api->is_mapped) return false;
-    constexpr fefw_foundation::RelianceLoad loads[] = {FEFW_RELIANCE_LOADS};
-    return fefw_foundation::unsigned_reliance_loads(g_api->main_base, loads, [](uintptr_t addr, size_t size) {
-        return is_site_lifted(addr + 4, FEFW_SITE_KIND_INLINE) && g_api->is_mapped(addr, size);
-    });
-#else
-    return false;
 #endif
+    return false;
 }
 
 struct MidSiteSlot {
@@ -991,7 +1003,7 @@ void* api_menu_add_entry(void* menu, const FefwMenuEntry* entry) { return g_menu
 void* api_menu_add_config_header(void* menu, const FefwMenuEntry* entry) {
     return g_menu_host.add_config_header(menu, entry);
 }
-const char* api_get_main_build_id() { return g_lifted_build_id.c_str(); }
+const char* api_get_main_build_id() { return main_build_id(g_api).c_str(); }
 void* api_menu_open_submenu(void* item) { return g_menu_host.open_submenu(item); }
 void api_menu_refresh(void* item) { g_menu_host.refresh(item); }
 int api_menu_set_step(void* item, FefwMenuStepFn fn) { return fefw_foundation::MenuHost::set_step(item, fn); }
@@ -1129,7 +1141,7 @@ NXMOD_EXPORT const char* fefw_nxmod_host_build_id(const NxModApi* nx_api) {
         if (!g_host_nx) g_host_nx = nx_api;
         load_lifted_sites(nx_api);
     }
-    return g_lifted_build_id.c_str();
+    return main_build_id(g_api).c_str();
 }
 
 // Single process-wide FefwApi host entry point called by every code-plugin DLL's nxmod_init().
