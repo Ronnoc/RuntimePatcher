@@ -11,6 +11,8 @@ A build gets its profile in one of two ways:
 | `--game-exefs <dir>` + `--hooks <hooks.json>` (or `FEFW_GAME_EXEFS` + `FEFW_GAME_HOOKS`) | local build with your own game dump |
 | `--profile <file or encoded text>` (or `FEFW_GAME_PROFILE`) | CI / any machine without game files |
 
+To support several game versions in one build, see [Several game versions](#several-game-versions).
+
 ## Hooks file
 
 Hand-written JSON with the values that cannot be read from the game's symbol tables. Numbers may be JSON numbers
@@ -69,7 +71,8 @@ or `"0x..."` strings; keys starting with `_` and `note` fields are ignored.
   (using sites pre-compiled into `mid_hooks` within the 144-slot static IPS cave), while all other `.nro` code
   plugins are skipped cleanly. Omitting this key preserves the default behavior of skipping all `.nro` plugins when
   `dynpatch` is unavailable.
-- `game`: becomes `FEFW_GAME_<NAME>` macros in `build/nx/gen/fefw_game_offsets.h`, used by `nx/src/nx_game_hooks.cpp`.
+- `game`: becomes fields of that version's `FEFW_NX_PROFILES` entry in `build/nx/gen*/fefw_game_offsets.h`, used by
+  `nx/src/nx_game_hooks.cpp`. The build stops if a required value is missing.
 
 Everything else (main's build id, `.text` extent, `MOD0` offset, `.bss` tail boot-slot address, PLT/GOT slots of
 the redirected imports, `malloc`, and the sdk symbol offsets) is read from the game files. The NRO bootstrap does
@@ -100,7 +103,7 @@ cmake -S . -B build/host -A x64 -DFEFW_PC_PROFILE_DIR=build/pc
 cmake --build build/host --config Release --target fefw_runtime_patcher
 ```
 
-To build a single PC DLL covering multiple game updates, pass `--profile` more than once:
+To build a single PC DLL covering multiple game updates, pass `--profile` more than once (or one bundle):
 
 ```
 python tools/game_profile.py pc build/pc --profile profile_v1.json --profile profile_v2.json
@@ -116,6 +119,39 @@ the loads in the launcher's site table. Both hosts check all four mapped instruc
 than 256 rows. Older profiles still build with the 256-row limit. Above the active limit the overlay logs the
 error and leaves the base file in place, so reduce the mod list or fix the installation before playing.
 
+## Several game versions
+
+One package can support several versions of the game. Each needs its own hooks file, because the addresses differ.
+
+1. Build the first version as usual. This writes `build/nx/game_profile.json`; keep a copy as `v1.json`.
+2. Make the profile of the next version from its `exefs`:
+
+   ```
+   python tools/game_profile.py extract <exefs of v2> <hooks file of v2> v2.json --base v1.json
+   ```
+
+   Every instruction in the hooks file is checked against that `main`. An update may come without an `sdk`. Then
+   the sdk offsets are taken from `--base`, and the bootstrap checks at boot that the sdk really is that one.
+3. Build with all of them, primary version first:
+
+   ```
+   python tools/build_emulator_mod.py foundation --game-exefs <v1> --hooks <v1 hooks> --extra-profile v2.json
+   python tools/build_emulator_mod.py foundation --profile v1.json --profile v2.json
+   ```
+
+   `FEFW_EXTRA_PROFILES` is the same as `--extra-profile` (several files separated like `PATH`).
+
+The package then has one `exefs/<main build id>.ips` per version and a single `subsdk9` and `runtime_patcher.nro`.
+The loader applies the `.ips` that matches the game. `subsdk9` recognises `main` by its `.text` size and `MOD0`
+offset, the runtime by its `MOD0` offset and the `MENU_RESUME` instruction. On a version that is not in the build
+no patch is applied, so the game runs without the runtime. Plugins read the running version from
+`api->get_main_build_id()` and must bring addresses for it themselves.
+
+The room for static hooks differs per version: it is what is left of the last `.text` page. If a version's hooks do
+not fit, the build says how many do. Keep the runtime's own menu hooks (`system_menu`, `config_*`) and leave out the
+`static_fallback_plugins` sites for that version; plugins still install their hooks dynamically there.
+`mid_hooks` and `static_fallback_plugins` may therefore differ between versions.
+
 ## Saving a profile for CI
 
 A local build with `--game-exefs` + `--hooks` writes `build/nx/game_profile.json`. It also records which game
@@ -125,6 +161,15 @@ Convert it to one line and store that as the repository secret `FEFW_GAME_PROFIL
 ```
 python tools/game_profile.py encode build/nx/game_profile.json | gh secret set FEFW_GAME_PROFILE
 ```
+
+For several versions pass every profile; they are stored together as one bundle:
+
+```
+python tools/game_profile.py encode v1.json v2.json | gh secret set FEFW_GAME_PROFILE
+```
+
+(A build with `--extra-profile` already saves such a bundle as `build/nx/game_profile.json`.) The release workflow
+then builds the Switch and PC packages for all of them.
 
 Do this again after a game update, after changing the hooks file, or when a profile build fails with
 "imports are not in the game profile".

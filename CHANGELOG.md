@@ -9,6 +9,17 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+<!-- release: minor -->
+- One build can now support several game versions on Switch and emulators too, not only on PC. The package has one
+  `exefs/<main build id>.ips` per version, and the shared `subsdk9` and runtime pick the running version's
+  addresses. Pass `--profile` more than once or add `--extra-profile`.
+- A game profile secret can hold several versions (`game_profile.py encode a.json b.json`), and
+  `game_profile.py extract` makes the profile of another version from its `exefs`. The release workflow now ships
+  the per-version `reliance_<build id>` files in the PC package.
+- The bootstrap checks the sdk before it uses the profile's sdk offsets. With another sdk the game starts without
+  the runtime and the log says why.
+- `version.json` of the Switch package lists the supported versions in `game_build_ids`.
+
 ## [0.7.3]
 
 - Fixed a post-battle crash when merged `Reliance.bin` tables exceed 256 support rows. With the four pair

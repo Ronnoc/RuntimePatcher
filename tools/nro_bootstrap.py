@@ -5,11 +5,14 @@ Produces
     Its DT_INIT (fefw_boot_init) locates `main` via svcQueryMemory and writes the dispatch entry points into
     a 16-byte slot in main's .bss tail. Neither main nor subsdk9 assumes a fixed distance between them, so
     extra subsdk3..8 modules cannot break boot.
-  * an IPS32 patch for the game's `main` that places tiny local stubs in main's .text tail padding and
+  * one IPS32 patch per supported game version (named after its build id) for `main` that places tiny local stubs in main's .text tail padding and
     redirects nn::fs / nn::hid PLT entries and mid-function hook sites to those stubs (all branches stay
     inside `main`).
 The first OpenFile after the romfs is mounted loads romfs:/fefw/runtime_patcher.nro through nn::ro; from then on
 the stubs forward to the NRO's fefw_fs_* hooks (looked up statelessly with nn::ro::LookupSymbol).
+
+The single subsdk9 carries one table row per game version and picks the row whose .text extent and MOD0 offset
+match the mapped `main`.
 """
 import argparse
 import os
@@ -53,12 +56,12 @@ def _pc_relative(insn):
             or (insn & 0x1F000000) == 0x10000000   # ADR / ADRP
             or (insn & 0x3B000000) == 0x18000000)  # LDR (literal)
 SDK_SYMS = {
-    "SDK_OFF_OpenFile": "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci",
-    "SDK_OFF_RoInitialize": "_ZN2nn2ro10InitializeEv",
-    "SDK_OFF_RoRegisterModuleInfo": "_ZN2nn2ro18RegisterModuleInfoEPNS0_16RegistrationInfoEPKv",
-    "SDK_OFF_RoGetBufferSize": "_ZN2nn2ro13GetBufferSizeEPmPKv",
-    "SDK_OFF_RoLoadModule": "_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmi",
-    "SDK_OFF_RoLookupSymbol": "_ZN2nn2ro12LookupSymbolEPmPKc",
+    "sdk_open": "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci",
+    "ro_init": "_ZN2nn2ro10InitializeEv",
+    "ro_register": "_ZN2nn2ro18RegisterModuleInfoEPNS0_16RegistrationInfoEPKv",
+    "ro_bufsize": "_ZN2nn2ro13GetBufferSizeEPmPKv",
+    "ro_load": "_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmi",
+    "ro_lookup": "_ZN2nn2ro12LookupSymbolEPmPKc",
 }
 FORBIDDEN_RELOCS = {257, 258, 259}  # R_AARCH64_ABS64/ABS32/ABS16: would hard-code a link-time address
 
@@ -256,15 +259,10 @@ def _enc_br(rn):
     return 0xD61F0000 | (rn << 5)
 
 
-def build(nx_dir, out_dir, profile, clang, lld, mount="Contents", hook_mode="hybrid"):
-    if hook_mode not in ("hybrid", "static", "dynamic"):
-        raise SystemExit(f"[!] invalid hook_mode: {hook_mode}")
-    boot_dir = os.path.join(nx_dir, "boot")
-    os.makedirs(out_dir, exist_ok=True)
-
+def plan_main(profile, hook_mode="hybrid"):
+    """Patch of one game version's `main`: (IPS records, boot_config.h table row)."""
     m = profile["main"]
-    syms_off = profile["sdk"]["syms"]
-    offs = {macro: syms_off[name] for macro, name in SDK_SYMS.items()}
+    bid = m["build_id"][:16]
     mid_hooks = profile["mid_hooks"] if hook_mode in ("static", "hybrid") else []
     if mid_hooks and len(mid_hooks) > MAX_MID_HOOKS:
         raise SystemExit(f"[!] too many static mid hooks ({len(mid_hooks)} > {MAX_MID_HOOKS}); "
@@ -351,22 +349,49 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents", hook_mode="hyb
 
     cave_bytes = struct.pack(f"<{len(cave)}I", *cave)
     if cave_va + len(cave_bytes) > cave_end:
+        fit = (cave_end - cave_va - (len(cave_bytes) - 20 * len(mid_hooks))) // 20
         raise SystemExit(
-            f"[!] main .text tail cave overflow: need 0x{len(cave_bytes):x} bytes at 0x{cave_va:x}, "
-            f"available 0x{cave_end - cave_va:x} bytes ({len(mid_hooks)} mid hooks)"
+            f"[!] main {bid}: .text tail cave overflow: need 0x{len(cave_bytes):x} bytes at 0x{cave_va:x}, "
+            f"available 0x{cave_end - cave_va:x} bytes ({len(mid_hooks)} mid hooks, at most {max(fit, 0)} fit). Keep only the "
+            f"runtime's own menu hooks in this version's hooks file"
         )
+
+    records = []
+    for i, name in enumerate(PLT_IMPORTS):
+        records.append((m["plt"][name], struct.pack("<I", _enc_b(m["plt"][name], plt_stub_vas[i]))))
+    for k, (_name, va, _insn) in enumerate(mid_hooks):
+        records.append((va, struct.pack("<I", _enc_b(va, mid_stub_vas[k]))))
+    records.append((cave_va, cave_bytes))
+    records.extend(reliance_records(profile))
+
+    row = {
+        "text_pages": m["text_pages"], "mod0": m["mod0"], "slot": slot_va, "got_open": m["got"][PLT_IMPORTS[0]],
+        "malloc_va": m["malloc"], "orig_open": orig_plt_vas[0], "orig_read": orig_plt_vas[1],
+        "orig_size": orig_plt_vas[3], "orig_close": orig_plt_vas[4], "sdk_mod0": profile["sdk"]["mod0"],
+    }
+    row.update((field, profile["sdk"]["syms"][name]) for field, name in SDK_SYMS.items())
+    print(f"[+] NRO bootstrap ({hook_mode}) main {bid}: cave 0x{len(cave_bytes):x}/0x{cave_end - cave_va:x} bytes, "
+          f"{len(PLT_IMPORTS)} PLT redirects, {len(mid_hooks)} static mid hooks")
+    return records, row
+
+
+def build(nx_dir, out_dir, profiles, clang, lld, mount="Contents", hook_mode="hybrid"):
+    """Returns ([(build id, ips bytes, records), ...] per game version, path of the shared subsdk9)."""
+    if hook_mode not in ("hybrid", "static", "dynamic"):
+        raise SystemExit(f"[!] invalid hook_mode: {hook_mode}")
+    boot_dir = os.path.join(nx_dir, "boot")
+    os.makedirs(out_dir, exist_ok=True)
+    patches, rows = [], []
+    for profile in profiles:
+        records, row = plan_main(profile, hook_mode)
+        patches.append((profile["main"]["build_id"].upper(), ips32(records), records))
+        rows.append(row)
 
     with open(os.path.join(out_dir, "boot_config.h"), "w", encoding="utf-8") as f:
         f.write("// Generated by tools/nro_bootstrap.py. Do not edit.\n#pragma once\n")
-        for k, v in offs.items():
-            f.write(f"#define {k} 0x{v:x}ul\n")
-        f.write(f"#define MAIN_MOD0 0x{m['mod0']:x}u\n")
-        f.write(f"#define MAIN_TEXT_PAGES 0x{m['text_pages']:x}ul\n")
-        f.write(f"#define MAIN_BOOT_SLOT 0x{slot_va:x}ul\n")
-        f.write(f"#define MAIN_GOT_0 0x{m['got'][PLT_IMPORTS[0]]:x}ul\n")
-        f.write(f"#define MAIN_MALLOC_VA 0x{m['malloc']:x}ul\n")
-        for idx in (0, 1, 3, 4):
-            f.write(f"#define MAIN_ORIG_{idx}_VA 0x{orig_plt_vas[idx]:x}ul\n")
+        f.write("// One row per game version (struct GameMain in nx/boot/boot.c).\n#define FEFW_BOOT_GAMES \\\n")
+        f.write("".join("    {" + ", ".join(f".{k} = 0x{v:x}ul" for k, v in row.items()) + "}, \\\n" for row in rows))
+        f.write("\n")
         f.write(f'#define FEFW_MOUNT "{mount}"\n')
         f.write(f'#define FEFW_NRO_PATH "{mount}:/fefw/runtime_patcher.nro"\n')
         f.write(f'#define FEFW_NRR_PATH "{mount}:/fefw/runtime_patcher.nrr"\n')
@@ -403,17 +428,8 @@ def build(nx_dir, out_dir, profile, clang, lld, mount="Contents", hook_mode="hyb
     nso_path = os.path.join(out_dir, "subsdk9")
     nso_tool.cmd_elf2nso(argparse.Namespace(elf=elf, out=nso_path))
 
-    records = []
-    for i, name in enumerate(PLT_IMPORTS):
-        records.append((m["plt"][name], struct.pack("<I", _enc_b(m["plt"][name], plt_stub_vas[i]))))
-    for k, (_name, va, _insn) in enumerate(mid_hooks):
-        records.append((va, struct.pack("<I", _enc_b(va, mid_stub_vas[k]))))
-    records.append((cave_va, cave_bytes))
-
-    records.extend(reliance_records(profile))
-    print(f"[+] NRO bootstrap ({hook_mode}): layout-independent (main cave 0x{cave_va:x}+0x{len(cave_bytes):x}/0x{cave_end - cave_va:x}, "
-          f"slot 0x{slot_va:x}), {len(PLT_IMPORTS)} PLT redirects, {len(mid_hooks)} static mid hooks")
-    return m["build_id"], ips32(records), records, nso_path
+    print(f"[+] NRO bootstrap: one layout-independent subsdk9 for {len(patches)} game version(s)")
+    return patches, nso_path
 
 
 def reliance_records(profile):

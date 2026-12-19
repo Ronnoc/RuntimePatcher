@@ -5,7 +5,7 @@
 // rejects absolute relocations, so the module needs no relocation by rtld). On startup (DT_INIT =
 // fefw_boot_init), we locate main via svcQueryMemory and write our dispatch entry points into main's
 // .bss boot slot, making the bootstrap independent of any extra subsdk3..8 modules between main and subsdk9.
-#include "boot_config.h"  // generated: SDK_OFF_*, MAIN_*, FEFW_NRO_PATH, FEFW_NRR_PATH
+#include "boot_config.h"  // generated: FEFW_BOOT_GAMES, FEFW_NRO_PATH, FEFW_NRR_PATH
 
 typedef unsigned long u64;
 typedef unsigned int u32;
@@ -25,7 +25,22 @@ typedef struct {
 extern char fefw_boot_dispatch[];
 extern char fefw_boot_mid_common[];
 
+// One row per supported game version (main- and sdk-relative offsets). Plain integers: no relocations.
+typedef struct {
+    u64 text_pages;  // page-aligned .text extent; with `mod0` it identifies the version
+    u64 mod0;
+    u64 slot;        // 16-byte dispatch slot in the .bss tail
+    u64 got_open;    // GOT entry of nn::fs::OpenFile
+    u64 malloc_va;
+    u64 orig_open, orig_read, orig_size, orig_close;  // copies of the original PLT entries
+    u64 sdk_mod0;
+    u64 sdk_open, ro_init, ro_register, ro_bufsize, ro_load, ro_lookup;
+} GameMain;
+
+static const GameMain kGames[] = {FEFW_BOOT_GAMES};
+
 static u64 g_main_base;
+static const GameMain* g_game;
 
 static void dbg(const char* s) {
     u64 n = 0;
@@ -59,14 +74,20 @@ static u32 query_memory(MemInfo* out, u64 addr) {
 
 #define FEFW_MOD0_MAGIC ((u32)'M' | ((u32)'O' << 8) | ((u32)'D' << 16) | ((u32)'0' << 24))
 
-static int is_main_region(const MemInfo* mi) {
-    return (mi->perm & 7u) == 5u && mi->size == MAIN_TEXT_PAGES &&
-           *(const u32*)(mi->addr + 4) == MAIN_MOD0 &&
-           *(const u32*)(mi->addr + MAIN_MOD0) == FEFW_MOD0_MAGIC;
+// The game version whose main is mapped as this region, or 0.
+static const GameMain* match_main(const MemInfo* mi) {
+    if ((mi->perm & 7u) != 5u) return 0;
+    for (u32 i = 0; i < sizeof(kGames) / sizeof(kGames[0]); i++) {
+        const GameMain* g = &kGames[i];
+        if (mi->size == g->text_pages && *(const u32*)(mi->addr + 4) == (u32)g->mod0 &&
+            *(const u32*)(mi->addr + g->mod0) == FEFW_MOD0_MAGIC)
+            return g;
+    }
+    return 0;
 }
 
-// Locate main's runtime base by scanning R-X regions around our own module for main's exact
-// text-page extent + MOD0 signature.
+// Locate main's runtime base by scanning R-X regions around our own module for the exact
+// text-page extent + MOD0 signature of a supported main. Sets g_game.
 // Note: never start svcQueryMemory at 0 — on Horizon (39-bit address space starting at 0x8000000),
 // addr=0 is below address_space_start, so the kernel returns a synthetic Inaccessible block
 // {addr=address_space_end, size=-address_space_end} whose addr+size wraps to 0.
@@ -78,7 +99,7 @@ static u64 find_main_base(void) {
         MemInfo mi;
         if (query_memory(&mi, cur) != 0) break;
         if (mi.addr > cur) break;  // stepped below address_space_start (synthetic Inaccessible)
-        if (is_main_region(&mi)) return mi.addr;
+        if ((g_game = match_main(&mi)) != 0) return mi.addr;
         if (mi.addr == 0) break;
         cur = mi.addr - 1;
     }
@@ -87,7 +108,7 @@ static u64 find_main_base(void) {
     for (u32 guard = 0; guard < 0x10000; guard++) {
         MemInfo mi;
         if (query_memory(&mi, cur) != 0) break;
-        if (is_main_region(&mi)) return mi.addr;
+        if ((g_game = match_main(&mi)) != 0) return mi.addr;
         u64 next = mi.addr + mi.size;
         if (next <= cur) break;
         cur = next;
@@ -99,11 +120,11 @@ static u64 find_main_base(void) {
 void fefw_boot_init(void) {
     u64 mb = find_main_base();
     if (!mb) {
-        dbg("[FEFW-BOOT] main module not found");
+        dbg("[FEFW-BOOT] main module not found (unsupported game version?)");
         return;
     }
     g_main_base = mb;
-    volatile u64* slot = (volatile u64*)(mb + MAIN_BOOT_SLOT);
+    volatile u64* slot = (volatile u64*)(mb + g_game->slot);
     slot[0] = (u64)fefw_boot_dispatch;
     slot[1] = (u64)fefw_boot_mid_common;
     __asm__ volatile("dmb ishst" ::: "memory");
@@ -115,8 +136,8 @@ void fefw_boot_init(void) {
 static u64 bound_open_file(void) {
     u64 mb = g_main_base;
     if (!mb) return 0;
-    u64 v = *(volatile u64*)(mb + MAIN_GOT_0);
-    if (v >= mb && v < mb + MAIN_TEXT_PAGES) return 0;
+    u64 v = *(volatile u64*)(mb + g_game->got_open);
+    if (v >= mb && v < mb + g_game->text_pages) return 0;
     return v;
 }
 
@@ -139,11 +160,19 @@ static const char* hook_name(u64 idx, char buf[24]) {
 }
 
 // sdk base: the real nn::fs::OpenFile (bound into main's GOT by rtld) minus its offset in sdk.
-static u64 sdk(u64 off) { return bound_open_file() - SDK_OFF_OpenFile + off; }
+static u64 sdk(u64 off) { return bound_open_file() - g_game->sdk_open + off; }
+
+// The sdk offsets are only usable on the sdk they were read from (an update may ship another one).
+static int sdk_matches(void) {
+    u64 base = sdk(0);
+    MemInfo mi;
+    return (base & 0xFFF) == 0 && query_memory(&mi, base) == 0 && mi.addr == base && (mi.perm & 7u) == 5u &&
+           *(const u32*)(base + 4) == (u32)g_game->sdk_mod0;
+}
 
 static void* alloc_pages(u64 size) {
     size = (size + 0xFFF) & ~0xFFFul;
-    u64 raw = (u64)((void* (*)(u64))(g_main_base + MAIN_MALLOC_VA))(size + 0x1000);
+    u64 raw = (u64)((void* (*)(u64))(g_main_base + g_game->malloc_va))(size + 0x1000);
     if (!raw) return 0;
     char* p = (char*)((raw + 0xFFF) & ~0xFFFul);
     for (u64 i = 0; i < size; i++) p[i] = 0;
@@ -158,19 +187,26 @@ static void* read_whole(const char* path, u64* out_size) {
     typedef void (*CloseFn)(FileHandle);
     u64 mb = g_main_base;
     FileHandle h;
-    if (((OpenFn)(mb + MAIN_ORIG_0_VA))(&h, path, 1) != 0) return 0;
+    if (((OpenFn)(mb + g_game->orig_open))(&h, path, 1) != 0) return 0;
     long size = 0;
     void* buf = 0;
-    if (((SizeFn)(mb + MAIN_ORIG_3_VA))(&size, h) == 0 && size > 0) {
+    if (((SizeFn)(mb + g_game->orig_size))(&size, h) == 0 && size > 0) {
         buf = alloc_pages((u64)size);
-        if (buf && ((ReadFn)(mb + MAIN_ORIG_1_VA))(h, 0, buf, (u64)size) != 0) buf = 0;
+        if (buf && ((ReadFn)(mb + g_game->orig_read))(h, 0, buf, (u64)size) != 0) buf = 0;
     }
-    ((CloseFn)(mb + MAIN_ORIG_4_VA))(h);
+    ((CloseFn)(mb + g_game->orig_close))(h);
     *out_size = (u64)size;
     return buf;
 }
 
 static int try_load(void) {
+    static int bad_sdk;
+    if (bad_sdk) return 0;
+    if (!sdk_matches()) {
+        bad_sdk = 1;
+        dbg("[FEFW-BOOT] sdk differs from the one in the game profile; runtime not loaded");
+        return 0;
+    }
     u64 nro_size = 0, nrr_size = 0;
     void* nro = read_whole(FEFW_NRO_PATH, &nro_size);
     if (!nro) return 0;  // romfs not mounted yet (or file missing): retry on a later OpenFile
@@ -180,28 +216,28 @@ static int try_load(void) {
         return 0;
     }
     dbg("[FEFW-BOOT] loading runtime_patcher.nro");
-    Result r = ((Result (*)(void))sdk(SDK_OFF_RoInitialize))();
+    Result r = ((Result (*)(void))sdk(g_game->ro_init))();
     dbg_rc("nn::ro::Initialize", r);
     void* reg = alloc_pages(0x1000);
     void* mod = alloc_pages(0x1000);
-    r = ((Result (*)(void*, const void*))sdk(SDK_OFF_RoRegisterModuleInfo))(reg, nrr);
+    r = ((Result (*)(void*, const void*))sdk(g_game->ro_register))(reg, nrr);
     dbg_rc("nn::ro::RegisterModuleInfo", r);
     if (r) return 0;
     u64 bss_size = 0;
-    r = ((Result (*)(u64*, const void*))sdk(SDK_OFF_RoGetBufferSize))(&bss_size, nro);
+    r = ((Result (*)(u64*, const void*))sdk(g_game->ro_bufsize))(&bss_size, nro);
     if (r) {
         dbg_rc("nn::ro::GetBufferSize", r);
         return 0;
     }
     void* bss = bss_size ? alloc_pages(bss_size) : 0;
-    r = ((Result (*)(void*, const void*, void*, u64, int))sdk(SDK_OFF_RoLoadModule))(mod, nro, bss, bss_size, 1);
+    r = ((Result (*)(void*, const void*, void*, u64, int))sdk(g_game->ro_load))(mod, nro, bss, bss_size, 1);
     dbg_rc("nn::ro::LoadModule", r);
     return r == 0;
 }
 
 static u64 lookup(const char* name) {
     u64 addr = 0;
-    Result r = ((Result (*)(u64*, const char*))sdk(SDK_OFF_RoLookupSymbol))(&addr, name);
+    Result r = ((Result (*)(u64*, const char*))sdk(g_game->ro_lookup))(&addr, name);
     return r == 0 ? addr : 0;
 }
 

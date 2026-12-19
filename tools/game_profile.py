@@ -14,6 +14,11 @@ A local build with the game files (--game-exefs + --hooks <hand-written hooks fi
   python tools/game_profile.py encode build/nx/game_profile.json
 
 The build reads a profile with --profile <file>, or FEFW_GAME_PROFILE (a path, or the encoded text).
+
+Several game versions: one spec may hold a bundle {"schema": 2, "profiles": [<profile>, ...]}, first = primary
+(`encode a.json b.json` writes one). `extract` makes the profile of another version without building:
+
+  python tools/game_profile.py extract <its exefs> <its hooks file> <out.json> --base build/nx/game_profile.json
 """
 import argparse
 import base64
@@ -27,6 +32,7 @@ import zlib
 import nso_tool
 
 SCHEMA = 1
+BUNDLE_SCHEMA = 2   # {"schema": 2, "profiles": [...]}; older tools reject it instead of using one version
 SDK_MODULES = ("main", "subsdk0", "subsdk1", "subsdk2", "subsdk3", "sdk")
 
 
@@ -175,10 +181,15 @@ def from_exefs(exefs, hooks, sdk_symbols):
     missing = [n for n in sdk_symbols if n not in found]
     if missing:
         raise SystemExit(f"[!] sdk does not export: {missing}")
+    sdk = {"mod0": struct.unpack_from("<I", img, 4)[0], "syms": {n: found[n] for n in sdk_symbols}}
+    return _assemble(main, sdk, hooks)
+
+
+def _assemble(main, sdk, hooks):
     prof = {
         "schema": SCHEMA,
         "main": main,
-        "sdk": {"mod0": struct.unpack_from("<I", img, 4)[0], "syms": {n: found[n] for n in sdk_symbols}},
+        "sdk": sdk,
         "title_id": hooks["title_id"],
         "mid_hooks": hooks["mid_hooks"],
         "game": hooks["game"],
@@ -191,21 +202,46 @@ def from_exefs(exefs, hooks, sdk_symbols):
     return prof
 
 
-def encode(profile):
+def _as_list(profiles):
+    return [profiles] if isinstance(profiles, dict) else list(profiles)
+
+
+def _payload(profiles):
+    """What is stored / hashed: a single profile stays as it always was, several become a bundle."""
+    profs = _as_list(profiles)
+    return profs[0] if len(profs) == 1 else {"schema": BUNDLE_SCHEMA, "profiles": profs}
+
+
+def validate_set(profiles):
+    """One package covers these versions: the bootstrap and the runtime must be able to tell them apart."""
+    if not profiles:
+        raise SystemExit("[!] no game profile")
+    for what, key in (("main.build_id", lambda p: p["main"]["build_id"].lower()),
+                      ("main.mod0", lambda p: p["main"]["mod0"])):
+        vals = [key(p) for p in profiles]
+        if len(set(vals)) != len(vals):
+            raise SystemExit(f"[!] two game profiles have the same {what}")
+    if len({(p.get("title_id") or "").upper() for p in profiles} - {""}) > 1:
+        raise SystemExit("[!] the game profiles are for different title ids")
+
+
+def encode(profiles):
+    profile = _payload(profiles)
     return base64.b64encode(zlib.compress(json.dumps(profile, separators=(",", ":")).encode(), 9)).decode()
 
 
-def fingerprint(profile):
+def fingerprint(profiles):
     """sha256 of the profile's content (key order and formatting ignored). Builds record it in version.json as
     "profile_sha256", so a package can be checked against the hooks it should have been built from without
     revealing them."""
     import hashlib
+    profile = _payload(profiles)
     text = json.dumps(profile, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def load(spec):
-    """Loads a profile from a file path or from encode() output."""
+def load_all(spec):
+    """Loads every profile of a file path or of encode() output: one, or the members of a bundle."""
     if os.path.isfile(spec):
         with open(spec, encoding="utf-8") as f:
             p = json.load(f)
@@ -214,12 +250,44 @@ def load(spec):
             p = json.loads(zlib.decompress(base64.b64decode(spec.strip(), validate=True)))
         except Exception:
             raise SystemExit("[!] game profile is neither a file nor valid encoded profile text")
-    if p.get("schema") != SCHEMA:
-        raise SystemExit(f"[!] game profile schema {p.get('schema')} != {SCHEMA}; re-export it")
-    return p
+    profs = p.get("profiles") if p.get("schema") == BUNDLE_SCHEMA else [p]
+    if not isinstance(profs, list) or not profs:
+        raise SystemExit("[!] game profile bundle is empty")
+    for one in profs:
+        if one.get("schema") != SCHEMA:
+            raise SystemExit(f"[!] game profile schema {one.get('schema')} != {SCHEMA}; re-export it")
+    return profs
 
 
-def save(profile, path):
+def load(spec):
+    """Loads the profile of a spec that holds exactly one."""
+    profs = load_all(spec)
+    if len(profs) != 1:
+        raise SystemExit(f"[!] expected one game profile, found a bundle of {len(profs)}")
+    return profs[0]
+
+
+def extract(exefs, hooks, base):
+    """Profile of another game version, from its exefs. Updates often leave out modules they did not change, so
+    without an `sdk` there the sdk offsets come from `base` (the bootstrap checks the sdk before using them)."""
+    import nro_bootstrap
+
+    if os.path.isfile(os.path.join(exefs, "sdk")):
+        prof = from_exefs(exefs, hooks, list(base["sdk"]["syms"]))
+    else:
+        print("[i] no sdk in this exefs: using the sdk offsets of the base profile")
+        prof = _assemble(nro_bootstrap.analyze_main(os.path.join(exefs, "main"), hooks), base["sdk"], hooks)
+    present = [m for m in SDK_MODULES if os.path.isfile(os.path.join(exefs, m))]
+    found = all_exports(exefs)
+    gone = sorted(n for n, mod in base["exports"].items() if mod in present and n not in found)
+    if gone:
+        raise SystemExit(f"[!] this version no longer exports: {gone}")
+    prof["exports"] = {n: found.get(n, mod) for n, mod in base["exports"].items()}
+    return prof
+
+
+def save(profiles, path):
+    profile = _payload(profiles)
     os.makedirs(os.path.dirname(os.path.abspath(path)), exist_ok=True)
     with open(path, "w", encoding="utf-8") as f:
         json.dump(profile, f, indent=1, sort_keys=True)
@@ -229,7 +297,12 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("encode", help="print a profile as one line of text for a CI secret")
-    c.add_argument("profile")
+    c.add_argument("profile", nargs="+", help="profile file(s); several become one bundle, first = primary")
+    x = sub.add_parser("extract", help="make the profile of another game version from its exefs")
+    x.add_argument("exefs", help="that version's exefs (main; sdk and subsdk* only if the update has them)")
+    x.add_argument("hooks", help="that version's hooks file")
+    x.add_argument("out")
+    x.add_argument("--base", required=True, help="saved profile of a version already built")
     h = sub.add_parser("hash", help="print the profile fingerprint recorded as profile_sha256 in version.json")
     h.add_argument("profile", help="profile file or encoded text")
     pc = sub.add_parser("pc", help="generate PC patch files and the DLL header")
@@ -241,11 +314,18 @@ def main():
         specs = args.profile or ([os.environ["FEFW_GAME_PROFILE"]] if os.environ.get("FEFW_GAME_PROFILE") else [])
         if not specs:
             ap.error("pass --profile or set FEFW_GAME_PROFILE")
-        write_pc_profile([load(s) for s in specs], args.directory)
+        write_pc_profile([p for s in specs for p in load_all(s)], args.directory)
     elif args.cmd == "hash":
-        print(fingerprint(load(args.profile)))
+        print(fingerprint(load_all(args.profile)))
+    elif args.cmd == "extract":
+        prof = extract(args.exefs, load_hooks(args.hooks), load_all(args.base)[0])
+        save(prof, args.out)
+        print(f"[+] game profile saved: {args.out} (main {prof['main']['build_id'][:16]}...)")
     else:
-        print(encode(load(args.profile)))
+        profs = [p for s in args.profile for p in load_all(s)]
+        if len(profs) > 1:
+            validate_set(profs)
+        print(encode(profs))
 
 
 if __name__ == "__main__":

@@ -49,11 +49,19 @@ uint32_t LookupModuleSymbol(unsigned long*, const Module*, const char*);
 
 namespace {
 
-#ifdef FEFW_NX_PROFILES
+// Mid-function hook site from the game profile.
+struct MidHookSiteDef {
+    const char* name;
+    uintptr_t va;
+    uint32_t insn;
+};
+
+// Everything that depends on the game version. One entry per supported version (FEFW_NX_PROFILES).
 struct NxGameProfile {
     const char* build_id;
+    uint32_t main_mod0;  // MOD0 offset of main; with the menu_resume instruction it identifies the version
     uintptr_t main_text_size;
-    uintptr_t menu_resume;
+    uintptr_t menu_resume;  // instruction after the menu hook site
     uint32_t menu_resume_insn;
     uint64_t system_menu_reg;
     FefwMenuConfig menu;
@@ -63,13 +71,12 @@ struct NxGameProfile {
     uint8_t has_fixed_pos;
     uint8_t has_reliance;
     fefw_foundation::RelianceLoad reliance_loads[4];
+    int mid_hook_count;
+    MidHookSiteDef mid_hooks[FEFW_PROFILE_MID_HOOKS];
+    const char* static_fallback_plugins[FEFW_PROFILE_FALLBACK_PLUGINS];  // nullptr-terminated
 };
-static const NxGameProfile kNxProfiles[] = {FEFW_NX_PROFILES};
-const NxGameProfile* g_active_profile = nullptr;
-#else
-constexpr uintptr_t kSigMenuResume = FEFW_GAME_MENU_RESUME;  // instruction after the menu hook site
-constexpr uint32_t kSigMenuResumeInsn = FEFW_GAME_MENU_RESUME_INSN;
-#endif
+const NxGameProfile kNxProfiles[] = {FEFW_NX_PROFILES};
+const NxGameProfile* g_active_profile = nullptr;  // set by main_base(); null = unsupported version
 
 uintptr_t g_main = 0;
 fefw_foundation::MenuHost g_menu_host;
@@ -123,11 +130,9 @@ int item_right(fefw_foundation::PluginMenuItem* item, int) { return fefw_foundat
 int item_left(fefw_foundation::PluginMenuItem* item, int) { return fefw_foundation::MenuHost::handle_step(item, -1); }
 void item_dtor_complete(fefw_foundation::PluginMenuItem* item) { g_menu_host.handle_dtor(item, 0); }
 void item_dtor_deleting(fefw_foundation::PluginMenuItem* item) { g_menu_host.handle_dtor(item, 1); }
-#if defined(FEFW_NX_PROFILES) || defined(FEFW_GAME_CONFIG_MENU_VTABLE)
 void item_config_set_pane(fefw_foundation::PluginMenuItem* item) { g_menu_host.handle_config_set_pane(item); }
 void item_config_header_pane(fefw_foundation::PluginMenuItem* item) { g_menu_host.handle_config_header_pane(item); }
 uint32_t item_config_is_fixed_pos(fefw_foundation::PluginMenuItem*) { return 0; }
-#endif
 
 uintptr_t self_base() { return fefw_nx::find_module_base(reinterpret_cast<uintptr_t>(&self_base)); }
 
@@ -141,10 +146,10 @@ uintptr_t main_base() {
 #endif
     uintptr_t base = m ? fefw_nx::find_module_base(m) : 0;
     bool menu_ok = false;
-#ifdef FEFW_NX_PROFILES
     if (base) {
         for (const auto& p : kNxProfiles) {
-            if (fefw_nx::is_readable(base + p.menu_resume, 4) &&
+            if (*reinterpret_cast<const uint32_t*>(base + 4) == p.main_mod0 &&
+                fefw_nx::is_readable(base + p.menu_resume, 4) &&
                 *reinterpret_cast<const uint32_t*>(base + p.menu_resume) == p.menu_resume_insn) {
                 g_active_profile = &p;
                 break;
@@ -176,79 +181,9 @@ uintptr_t main_base() {
             }
         }
     }
-#else
-    if (base && fefw_nx::is_readable(base + kSigMenuResume, 4) &&
-        *reinterpret_cast<const uint32_t*>(base + kSigMenuResume) == kSigMenuResumeInsn) {
-        FefwMenuConfig cfg{};
-        cfg.ui_heap_got = FEFW_GAME_UI_HEAP_GOT;
-        cfg.ui_alloc = FEFW_GAME_UI_ALLOC;
-        cfg.ui_submenu = FEFW_GAME_UI_SUBMENU;
-        cfg.ui_add_item = FEFW_GAME_UI_ADD_ITEM;
-        cfg.ui_refresh = FEFW_GAME_UI_REFRESH;
-        cfg.ui_item_vtable = FEFW_GAME_UI_ITEM_VTABLE;
-        cfg.ui_item_vtable_bytes = FEFW_GAME_UI_ITEM_VTABLE_BYTES;
-        cfg.vt_text = FEFW_GAME_VT_TEXT;
-        cfg.vt_confirm = FEFW_GAME_VT_CONFIRM;
-        cfg.vt_right = FEFW_GAME_VT_RIGHT;
-        cfg.vt_left = FEFW_GAME_VT_LEFT;
-
-        fefw_foundation::MenuPlatform plat{};
-        plat.main_base = base;
-        plat.call_game = &api_call_game;
-        plat.slot_text = reinterpret_cast<uint64_t>(&item_text);
-        plat.slot_confirm = reinterpret_cast<uint64_t>(&item_confirm);
-        plat.slot_left = reinterpret_cast<uint64_t>(&item_left);
-        plat.slot_right = reinterpret_cast<uint64_t>(&item_right);
-        plat.slot_dtor[0] = reinterpret_cast<uint64_t>(&item_dtor_complete);
-        plat.slot_dtor[1] = reinterpret_cast<uint64_t>(&item_dtor_deleting);
-        plat.lock_fn = &reg_lock;
-        plat.unlock_fn = &reg_unlock;
-        menu_ok = g_menu_host.init(cfg, plat);
-#if defined(FEFW_GAME_CONFIG_MENU_VTABLE)
-        if (menu_ok) {
-            FefwConfigTabConfig ccfg{};
-            ccfg.config_menu_vtable = FEFW_GAME_CONFIG_MENU_VTABLE;
-            ccfg.config_set_tab_count = FEFW_GAME_CONFIG_SET_TAB_COUNT;
-            ccfg.config_set_child_visible = FEFW_GAME_CONFIG_SET_CHILD_VISIBLE;
-            ccfg.config_set_help_mid = FEFW_GAME_CONFIG_SET_HELP_MID;
-            ccfg.config_menu_reg = FEFW_GAME_CONFIG_MENU_REG;
-            ccfg.config_tab_max_off = FEFW_GAME_CONFIG_TAB_MAX_OFF;
-            ccfg.config_cur_tab_off = FEFW_GAME_CONFIG_CUR_TAB_OFF;
-            ccfg.config_layout_off = FEFW_GAME_CONFIG_LAYOUT_OFF;
-            ccfg.config_item_cat_off = FEFW_GAME_CONFIG_ITEM_CAT_OFF;
-            ccfg.config_item_pane_off = FEFW_GAME_CONFIG_ITEM_PANE_OFF;
-            ccfg.vt_set_pane = FEFW_GAME_VT_SET_PANE;
-            ccfg.vanilla_tab_count = FEFW_GAME_CONFIG_VANILLA_TABS;
-            ccfg.config_title_idx_reg = FEFW_GAME_CONFIG_TITLE_IDX_REG;
-            ccfg.config_title_mid_reg = FEFW_GAME_CONFIG_TITLE_MID_REG;
-            ccfg.config_title_out_reg = FEFW_GAME_CONFIG_TITLE_OUT_REG;
-            ccfg.config_hide_pane_va = FEFW_GAME_CONFIG_HIDE_PANE_VA;
-            ccfg.config_help_pane_va = FEFW_GAME_CONFIG_HELP_PANE_VA;
-            uint64_t header_slot = 0;
-            uint64_t fixed_pos_slot = 0;
-#if defined(FEFW_GAME_CONFIG_HEADER_BUILD_PANE) && defined(FEFW_GAME_CONFIG_SET_TEXT_RAW) && \
-    defined(FEFW_GAME_CONFIG_HEADER_TITLE_PANE_VA) && defined(FEFW_GAME_VT_POST_ATTACH)
-            ccfg.config_header_build_pane = FEFW_GAME_CONFIG_HEADER_BUILD_PANE;
-            ccfg.config_set_text_raw = FEFW_GAME_CONFIG_SET_TEXT_RAW;
-            ccfg.config_header_title_pane_va = FEFW_GAME_CONFIG_HEADER_TITLE_PANE_VA;
-            ccfg.vt_post_attach = FEFW_GAME_VT_POST_ATTACH;
-            header_slot = reinterpret_cast<uint64_t>(&item_config_header_pane);
-#endif
-#if defined(FEFW_GAME_VT_IS_FIXED_POS)
-            ccfg.vt_is_fixed_pos = FEFW_GAME_VT_IS_FIXED_POS;
-            fixed_pos_slot = reinterpret_cast<uint64_t>(&item_config_is_fixed_pos);
-#endif
-            if (g_menu_host.init_config_tab(ccfg, reinterpret_cast<uint64_t>(&item_config_set_pane), header_slot,
-                                            fixed_pos_slot)) {
-                g_menu_host.register_runtime_info_row();
-            }
-        }
-#endif
-    }
-#endif
     g_main = base;
-    fefw_nx::log("game services: main @ %p, menu service %s", reinterpret_cast<void*>(base),
-                 menu_ok ? "enabled" : "DISABLED (unknown game build)");
+    fefw_nx::log("game services: main @ %p (%.16s), menu service %s", reinterpret_cast<void*>(base),
+                 g_active_profile ? g_active_profile->build_id : "unknown", menu_ok ? "enabled" : "DISABLED (unknown game build)");
     return base;
 }
 
@@ -304,14 +239,9 @@ struct FrameCallback {
 FrameCallback g_frame_callbacks[kMaxCallbacks];
 int g_frame_callback_count = 0;
 
-// Mid-function hook sites from the game profile (FEFW_MID_HOOK_SITES).
-struct MidHookSiteDef {
-    const char* name;
-    uintptr_t va;
-    uint32_t insn;
-};
-const MidHookSiteDef kMidHookSites[] = {FEFW_MID_HOOK_SITES{"", 0, 0}};
-constexpr int kMidHookCount = static_cast<int>(sizeof(kMidHookSites) / sizeof(kMidHookSites[0])) - 1;
+// Sites of the running game version (none before main_base() or on an unsupported version).
+int mid_hook_count() { return g_active_profile ? g_active_profile->mid_hook_count : 0; }
+const MidHookSiteDef& mid_hook_site(int k) { return g_active_profile->mid_hooks[k]; }
 
 #if defined(FEFW_HOOK_MODE_DYNAMIC) && FEFW_HOOK_MODE_DYNAMIC
 #define FEFW_HAS_DYN_HOOKS 1
@@ -329,7 +259,7 @@ constexpr int kMidHookCount = static_cast<int>(sizeof(kMidHookSites) / sizeof(kM
 
 constexpr int kMidSlots = FEFW_MAX_MID_HOOKS;
 constexpr int kMaxActiveThreadsPerSite = 8;
-static_assert(kMidHookCount <= kMidSlots, "game profile has more mid hooks than static slots");
+static_assert(FEFW_PROFILE_MID_HOOKS <= kMidSlots, "game profile has more mid hooks than static slots");
 fefw_foundation::OrderedMidHookList g_mid_hooks[kMidSlots];
 volatile uintptr_t g_mid_active_tid[kMidSlots][kMaxActiveThreadsPerSite];
 
@@ -374,10 +304,10 @@ int register_mid_hook_at(uintptr_t main_rel_va, uint32_t expected_insn, int32_t 
     // Static IPS sites (all sites in static mode; runtime menu sites in hybrid mode) take priority so we never
     // patch over an IPS branch with a dynamic trampoline (even when the static site's callback list is full).
     bool matched_static = false;
-    for (int k = 0; k < kMidHookCount; ++k) {
-        if (kMidHookSites[k].va != main_rel_va) continue;
+    for (int k = 0; k < mid_hook_count(); ++k) {
+        if (mid_hook_site(k).va != main_rel_va) continue;
         matched_static = true;
-        if (expected_insn != 0 && kMidHookSites[k].insn != expected_insn) {
+        if (expected_insn != 0 && mid_hook_site(k).insn != expected_insn) {
             unlock(&g_reg_lock);
             return 0;
         }
@@ -401,13 +331,13 @@ int register_mid_hook_ordered(const char* name, int32_t order, FefwMidHookFn fn,
     if (!name || !fn) return 0;
     int added = 0;
     lock(&g_reg_lock);
-    for (int k = 0; k < kMidHookCount; ++k) {
-        if (strcmp(kMidHookSites[k].name, name) != 0) continue;
+    for (int k = 0; k < mid_hook_count(); ++k) {
+        if (strcmp(mid_hook_site(k).name, name) != 0) continue;
 #if FEFW_HAS_STATIC_HOOKS
         if (g_mid_hooks[k].insert(order, fn, user)) ++added;
 #elif FEFW_HAS_DYN_HOOKS
         fefw_foundation::OrderedMidHookList* list = nullptr;
-        int slot = fefw_nx::dynpatch::install_site(kMidHookSites[k].va, kMidHookSites[k].insn, &list);
+        int slot = fefw_nx::dynpatch::install_site(mid_hook_site(k).va, mid_hook_site(k).insn, &list);
         if (slot >= 0 && list && list->insert(order, fn, user)) ++added;
 #endif
     }
@@ -420,15 +350,10 @@ int register_mid_hook(const char* name, FefwMidHookFn fn, void* user) {
 }
 
 // The System menu service: the profile's "system_menu" hook site, where the menu container is in register
-// FEFW_GAME_SYSTEM_MENU_REG.
+// SYSTEM_MENU_REG of the profile.
 void on_system_menu(void*, uint64_t* ctx) {
     if (!main_base() || !g_menu_host.is_ready()) return;
-#ifdef FEFW_NX_PROFILES
-    if (!g_active_profile) return;
     g_menu_host.on_system_menu(reinterpret_cast<void*>(ctx[g_active_profile->system_menu_reg]));
-#else
-    g_menu_host.on_system_menu(reinterpret_cast<void*>(ctx[FEFW_GAME_SYSTEM_MENU_REG]));
-#endif
 }
 
 void on_config_menu_items(void*, uint64_t* ctx) {
@@ -483,10 +408,10 @@ bool ensure_config_tab_hooks() {
     lock(&g_reg_lock);
     for (int i = 0; i < 5; ++i) {
         bool found = false;
-        for (int k = 0; k < kMidHookCount; ++k) {
-            if (strcmp(kMidHookSites[k].name, kSpecs[i].name) != 0) continue;
+        for (int k = 0; k < mid_hook_count(); ++k) {
+            if (strcmp(mid_hook_site(k).name, kSpecs[i].name) != 0) continue;
 #if FEFW_HAS_DYN_HOOKS && !FEFW_HAS_STATIC_HOOKS
-            if (!fefw_nx::dynpatch::can_install_site(kMidHookSites[k].va, kMidHookSites[k].insn)) {
+            if (!fefw_nx::dynpatch::can_install_site(mid_hook_site(k).va, mid_hook_site(k).insn)) {
                 found = false;
                 break;
             }
@@ -524,13 +449,7 @@ int register_config_tab_provider(int order, FefwMenuProviderFn fn, void* user) {
 }
 
 const char* api_get_main_build_id() {
-#if defined(FEFW_NX_PROFILES)
     return g_active_profile ? g_active_profile->build_id : "";
-#elif defined(FEFW_MAIN_BUILD_ID)
-    return g_menu_host.is_ready() ? FEFW_MAIN_BUILD_ID : "";
-#else
-    return "";
-#endif
 }
 
 int register_frame_callback(FefwFrameFn fn, void* user) {
@@ -699,15 +618,9 @@ void fefw_nx::note_game_file(const char* vpath) {
 }
 
 bool fefw_nx::reliance_patch_active() {
-#if defined(FEFW_NX_PROFILES)
+    const uintptr_t base = main_base();  // selects g_active_profile
     if (!g_active_profile || !g_active_profile->has_reliance) return false;
-    return fefw_foundation::unsigned_reliance_loads(main_base(), g_active_profile->reliance_loads, is_readable);
-#elif defined(FEFW_RELIANCE_LOADS)
-    constexpr fefw_foundation::RelianceLoad loads[] = {FEFW_RELIANCE_LOADS};
-    return fefw_foundation::unsigned_reliance_loads(main_base(), loads, is_readable);
-#else
-    return false;
-#endif
+    return fefw_foundation::unsigned_reliance_loads(base, g_active_profile->reliance_loads, is_readable);
 }
 
 size_t fefw_nx::probed_skill_row_limit() {
@@ -734,7 +647,7 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     g_runtime_status.version = 1u;
     g_runtime_status.size = sizeof(FefwRuntimeStatusV1);
 #if FEFW_HAS_STATIC_HOOKS
-    g_runtime_status.static_mid_hook_count = static_cast<uint16_t>(kMidHookCount);
+    g_runtime_status.static_mid_hook_count = static_cast<uint16_t>(mid_hook_count());
 #else
     g_runtime_status.static_mid_hook_count = 0u;
 #endif
@@ -761,27 +674,19 @@ void fefw_nx::load_plugins(const char* mount, PluginReadFn read_file, PluginList
     sort_plugin_names(list);
 
     bool static_fallback_only = false;
-#if defined(FEFW_STATIC_FALLBACK_PLUGINS) && FEFW_HAS_STATIC_HOOKS
-    static const char* const kStaticFallbackPlugins[] = {FEFW_STATIC_FALLBACK_PLUGINS};
     auto is_static_fallback_plugin = [](const char* pname) -> bool {
-        if (!pname) return false;
-        for (size_t i = 0; kStaticFallbackPlugins[i] != nullptr; ++i) {
-            if (strcmp(kStaticFallbackPlugins[i], pname) == 0) return true;
+#if FEFW_HAS_STATIC_HOOKS
+        if (!pname || !g_active_profile) return false;
+        for (const char* const* p = g_active_profile->static_fallback_plugins; *p; ++p) {
+            if (strcmp(*p, pname) == 0) return true;
         }
+#endif
         return false;
     };
-#else
-    auto is_static_fallback_plugin = [](const char*) -> bool { return false; };
-#endif
 
 #if FEFW_HAS_DYN_HOOKS
-#ifdef FEFW_NX_PROFILES
-    const size_t main_text_sz = g_active_profile ? static_cast<size_t>(g_active_profile->main_text_size)
-                                                 : static_cast<size_t>(FEFW_MAIN_TEXT_SIZE);
-#else
-    const size_t main_text_sz = static_cast<size_t>(FEFW_MAIN_TEXT_SIZE);
-#endif
-    if (!fefw_nx::dynpatch::init(mb, main_text_sz)) {
+    const size_t main_text_sz = g_active_profile ? static_cast<size_t>(g_active_profile->main_text_size) : 0;
+    if (!main_text_sz || !fefw_nx::dynpatch::init(mb, main_text_sz)) {
         static const char kAlert[] = "dynamic hooks unavailable";
         fefw_foundation::set_runtime_alert(kAlert);
         g_runtime_status.dynpatch_available = 0u;
@@ -956,7 +861,7 @@ FEFW_EXPORT void fefw_hid_GetNpadStateFullKey(nn::hid::NpadFullKeyState* s, cons
 #if FEFW_HAS_STATIC_HOOKS
 // Mid-function hook entry points, one per profile slot (the bootstrap looks them up by name).
 #define FEFW_MID_ENTRY(k) \
-    FEFW_EXPORT void fefw_mid_##k(uint64_t* ctx) { if ((k) < kMidHookCount) run_mid_hooks((k), ctx); }
+    FEFW_EXPORT void fefw_mid_##k(uint64_t* ctx) { run_mid_hooks((k), ctx); }
 FEFW_MID_ENTRY(0) FEFW_MID_ENTRY(1) FEFW_MID_ENTRY(2) FEFW_MID_ENTRY(3) FEFW_MID_ENTRY(4) FEFW_MID_ENTRY(5) FEFW_MID_ENTRY(6) FEFW_MID_ENTRY(7)
 FEFW_MID_ENTRY(8) FEFW_MID_ENTRY(9) FEFW_MID_ENTRY(10) FEFW_MID_ENTRY(11) FEFW_MID_ENTRY(12) FEFW_MID_ENTRY(13) FEFW_MID_ENTRY(14) FEFW_MID_ENTRY(15)
 FEFW_MID_ENTRY(16) FEFW_MID_ENTRY(17) FEFW_MID_ENTRY(18) FEFW_MID_ENTRY(19) FEFW_MID_ENTRY(20) FEFW_MID_ENTRY(21) FEFW_MID_ENTRY(22) FEFW_MID_ENTRY(23)

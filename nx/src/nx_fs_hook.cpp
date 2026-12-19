@@ -103,15 +103,19 @@ void spin_unlock(volatile int* l) { __atomic_store_n(l, 0, __ATOMIC_RELEASE); }
 uintptr_t own_base() { return fefw_nx::find_module_base(reinterpret_cast<uintptr_t>(&own_base)); }
 
 // sdk is loaded right after this module (rtld order: main, subsdk0..9, sdk). Identify it as the first
-// R-X region above our own .text whose header carries the MOD0 offset recorded at build time.
+// R-X region above our own .text whose header carries a MOD0 offset recorded at build time.
+const FefwSdk* g_sdk = nullptr;  // offsets of the sdk found by find_sdk_base()
 uintptr_t find_sdk_base() {
     uintptr_t addr = own_base();
     for (int guard = 0; addr && guard < 64; ++guard) {
         fefw_nx::MemoryInfo mi{};
         if (fefw_nx::svc_query_memory(&mi, addr) != 0) break;
-        if ((mi.perm & 7) == 5 && mi.addr != own_base() &&
-            *reinterpret_cast<const uint32_t*>(mi.addr + 4) == FEFW_SDK_MOD0_OFFSET) {
-            return static_cast<uintptr_t>(mi.addr);
+        if ((mi.perm & 7) == 5 && mi.addr != own_base()) {
+            for (const auto& s : kFefwSdks) {
+                if (*reinterpret_cast<const uint32_t*>(mi.addr + 4) != s.mod0) continue;
+                g_sdk = &s;
+                return static_cast<uintptr_t>(mi.addr);
+            }
         }
         uintptr_t next = mi.addr + mi.size;
         if (next <= addr) break;
@@ -127,8 +131,8 @@ uintptr_t static_sdk_symbol(const char* name) {
         fefw_nx::log("sdk located at %p via build-time layout", reinterpret_cast<void*>(sdk));
     }
     if (!sdk) return 0;
-    for (const auto& s : kFefwSdkSyms) {
-        if (strcmp(s.name, name) == 0) return sdk + static_cast<uintptr_t>(s.offset);
+    for (int i = 0; i < FEFW_SDK_SYM_COUNT; ++i) {
+        if (strcmp(kFefwSdkSymNames[i], name) == 0) return sdk + static_cast<uintptr_t>(g_sdk->offsets[i]);
     }
     return 0;
 }
