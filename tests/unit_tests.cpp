@@ -1064,6 +1064,25 @@ static void test_reliance_pair_indices() {
         --word;
     }
 
+    // A site list without @nsobid: the version is told by the code, patched (LDRH) or not (LDRSH)
+    using fefw_foundation::identify_build;
+    const fefw_foundation::RelianceProfile profiles[] = {
+        {"old", {{0, 0x794012a8}, {4, 0x794012a8}, {8, 0x79401028}, {12, 0x79401028}}},
+        {"new", {{4, 0x794012a8}, {8, 0x794012a8}, {12, 0x79401028}, {16, 0x79401028}}}};
+    uint32_t game[] = {0, 0x79c012a8, 0x79c012a8, 0x79c01028, 0x79c01028};
+    const uintptr_t main_base = reinterpret_cast<uintptr_t>(game);
+    auto identified = [&](auto can_read) {
+        const char* id = identify_build(main_base, profiles, can_read);
+        return std::string(id ? id : "");
+    };
+    CHECK(identified(readable) == "new");
+    for (auto& word : game) word &= ~(1u << 23);
+    CHECK(identified(readable) == "new");
+    CHECK(identified([=](uintptr_t addr, size_t) { return addr != main_base + 8; }).empty());
+    game[4] = 0;
+    CHECK(identified(readable).empty());
+    CHECK(identify_build(0, profiles, readable) == nullptr);
+
     const std::string path = "/GameData/Reliance.bin";
     std::string manifest = R"({"id":"support","table_patches":{"/GameData/Reliance.bin":[
         {"op":"APPEND_ROW","sheet":0,"key":"RID_New","clone_from":"UID_A","columns":{"0":"RID_New"}}
