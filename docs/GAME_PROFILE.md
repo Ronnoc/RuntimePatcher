@@ -100,6 +100,16 @@ cmake -S . -B build/host -A x64 -DFEFW_PC_PROFILE_DIR=build/pc
 cmake --build build/host --config Release --target fefw_runtime_patcher
 ```
 
+To build a single PC DLL covering multiple game updates, pass `--profile` more than once:
+
+```
+python tools/game_profile.py pc build/pc --profile profile_v1.json --profile profile_v2.json
+```
+
+This emits `FEFW_RELIANCE_PROFILES` in `fefw_pc_profile.h` plus per-build `reliance_<build_id16>.pchtxt` and
+`reliance_<build_id16>.sites` files tagged with `@nsobid`, so the launcher and DLL automatically select the entry
+matching the active build.
+
 Install `build/pc/reliance.pchtxt` and `build/pc/reliance.sites` next to the DLL in `exefs/` and run **Set up**.
 The launcher applies the patch before lifting. The DLL checks the build ID and the four inline sites just after
 the loads in the launcher's site table. Both hosts check all four mapped instructions before accepting more

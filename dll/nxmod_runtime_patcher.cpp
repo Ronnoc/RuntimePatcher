@@ -466,7 +466,23 @@ bool is_site_lifted(uint64_t addr, int kind) {
 // File edits can precede nxmod_init and plugin attachment. Use the early API and the launcher's
 // lifted site table to distinguish a fresh Set up from a new guest image with stale host code.
 bool reliance_patch_active() {
-#ifdef FEFW_RELIANCE_LOADS
+#if defined(FEFW_RELIANCE_PROFILES)
+    load_lifted_sites(g_api);
+    if (g_lifted_build_id.empty() || !g_api->is_mapped) return false;
+    struct RelianceProfileEntry {
+        const char* build_id;
+        fefw_foundation::RelianceLoad loads[4];
+    };
+    static constexpr RelianceProfileEntry kProfiles[] = {FEFW_RELIANCE_PROFILES};
+    for (const auto& p : kProfiles) {
+        if (g_lifted_build_id == p.build_id) {
+            return fefw_foundation::unsigned_reliance_loads(g_api->main_base, p.loads, [](uintptr_t addr, size_t size) {
+                return is_site_lifted(addr + 4, FEFW_SITE_KIND_INLINE) && g_api->is_mapped(addr, size);
+            });
+        }
+    }
+    return false;
+#elif defined(FEFW_RELIANCE_LOADS)
     load_lifted_sites(g_api);
     if (g_lifted_build_id != FEFW_RELIANCE_BUILD_ID || !g_api->is_mapped) return false;
     constexpr fefw_foundation::RelianceLoad loads[] = {FEFW_RELIANCE_LOADS};
@@ -969,6 +985,7 @@ void* api_menu_add_entry(void* menu, const FefwMenuEntry* entry) { return g_menu
 void* api_menu_add_config_header(void* menu, const FefwMenuEntry* entry) {
     return g_menu_host.add_config_header(menu, entry);
 }
+const char* api_get_main_build_id() { return g_lifted_build_id.c_str(); }
 void* api_menu_open_submenu(void* item) { return g_menu_host.open_submenu(item); }
 void api_menu_refresh(void* item) { g_menu_host.refresh(item); }
 int api_menu_set_step(void* item, FefwMenuStepFn fn) { return fefw_foundation::MenuHost::set_step(item, fn); }
@@ -1099,6 +1116,16 @@ NXMOD_EXPORT int nxmod_init(const NxModApi* api, const char* mod_dir) {
     return 0;
 }
 
+// Pre-attach query so multi-version plugin DLLs can select the matching game config and sites for the lifted build.
+NXMOD_EXPORT const char* fefw_nxmod_host_build_id(const NxModApi* nx_api) {
+    if (nx_api) {
+        if (!g_api) g_api = nx_api;
+        if (!g_host_nx) g_host_nx = nx_api;
+        load_lifted_sites(nx_api);
+    }
+    return g_lifted_build_id.c_str();
+}
+
 // Single process-wide FefwApi host entry point called by every code-plugin DLL's nxmod_init().
 NXMOD_EXPORT const FefwApi* fefw_nxmod_host_attach(const NxModApi* nx_api, const char* mod_dir,
                                                    const FefwHostGameConfig* game_cfg, const FefwHostSite* sites,
@@ -1180,6 +1207,7 @@ NXMOD_EXPORT const FefwApi* fefw_nxmod_host_attach(const NxModApi* nx_api, const
         g_fefw_api.register_mid_hook_at = &api_register_mid_hook_at;
         g_fefw_api.register_config_tab_provider = &api_register_config_tab_provider;
         g_fefw_api.menu_add_config_header = &api_menu_add_config_header;
+        g_fefw_api.get_main_build_id = &api_get_main_build_id;
 
         g_host_initialized = true;
     }

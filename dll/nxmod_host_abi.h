@@ -44,6 +44,11 @@ typedef const FefwApi* (*FefwNxmodHostAttachFn)(const NxModApi* nx_api, const ch
                                                 const FefwHostGameConfig* game_cfg, const FefwHostSite* sites,
                                                 int site_count);
 
+// Optional pre-attach query exported by fefw_runtime_patcher.dll ("fefw_nxmod_host_build_id").
+// Returns the lowercase 64-hex-char NSO Build ID of the lifted guest `main` module, or "" if unavailable.
+// Multi-version plugin DLLs call this before fefw_nxmod_host_attach() to select the matching game config and sites.
+typedef const char* (*FefwNxmodHostBuildIdFn)(const NxModApi* nx_api);
+
 #ifdef __cplusplus
 }
 #endif

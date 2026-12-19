@@ -220,6 +220,11 @@ typedef struct FefwApi {
     // the UTF-8 header title; `entry->confirm` is not invoked. Returns the native item, or NULL if called outside a
     // `register_config_tab_provider` callback or if the game profile does not provide section header addresses.
     void* (*menu_add_config_header)(void* menu, const FefwMenuEntry* entry);
+
+    // (appended to version 3; check `size`) Returns the lowercase 64-hex-char NSO Build ID of the running game
+    // `main` module, or "" if unknown. Allows a single plugin binary to select per-version addresses/offsets at
+    // runtime.
+    const char* (*get_main_build_id)(void);
 } FefwApi;
 
 #define FEFW_SETTINGS_NOT_READY (-2)

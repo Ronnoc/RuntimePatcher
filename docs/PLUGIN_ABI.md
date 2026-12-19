@@ -77,6 +77,7 @@ Both RuntimePatcher ABI tables are **strictly append-only**:
 | `v0.4.0` | `vfs_list_dir`, `vfs_read_file`, `blob_register`/`read`/`write`, `register_plugins_ready_callback`, `host_realloc`, `menu_is_open`, `register_mid_hook_ordered`, `register_mid_hook_at`, `register_config_tab_provider`, `menu_add_config_header` | Appended `config_tab` (tail-only; `v0.3.x` size accepted) | Append-only; rebuild plugins only if using the new APIs or new Switch static hook layout |
 | `v0.5.0`–`v0.5.1` | *(none)* | Unchanged | **100% ABI-identical to `v0.4.0`** |
 | `v0.6.0` | *(none)* | Unchanged | **100% ABI-identical to `v0.4.0`–`v0.5.1`**; `register_mid_hook_at` now attaches directly on both Switch (`--hook-mode hybrid` default) and PC lifted sites without pre-registering `g_sites` |
+| `next` | `get_main_build_id` | Optional pre-attach export `fefw_nxmod_host_build_id` | Append-only; enables single-binary multi-version plugins to select per-build addresses and PC host configs at runtime |
 
 ---
 

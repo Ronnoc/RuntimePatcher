@@ -666,6 +666,60 @@ SDK_FS_SYMBOLS = [
 GEN_DIR = os.path.join(BUILD_DIR, "gen")
 
 
+def _format_nx_profile_entry(prof):
+    g = prof["game"]
+    bid = prof["main"]["build_id"].lower()
+    has_cfg = 1 if "CONFIG_MENU_VTABLE" in g else 0
+    has_hdr = 1 if (
+        has_cfg
+        and "CONFIG_HEADER_BUILD_PANE" in g
+        and "CONFIG_SET_TEXT_RAW" in g
+        and "CONFIG_HEADER_TITLE_PANE_VA" in g
+        and "VT_POST_ATTACH" in g
+    ) else 0
+    has_fp = 1 if (has_cfg and "VT_IS_FIXED_POS" in g) else 0
+    patches = game_profile.reliance_patches(prof)
+    has_rel = 1 if patches else 0
+    rel_init = ", ".join(f"{{0x{va:x}u, 0x{w:x}u}}" for va, w in patches) if patches else "{0,0},{0,0},{0,0},{0,0}"
+    menu_vals = ", ".join(
+        f"0x{g.get(k, 0):x}ull"
+        for k in ("UI_HEAP_GOT", "UI_ALLOC", "UI_SUBMENU", "UI_ADD_ITEM", "UI_REFRESH",
+                  "UI_ITEM_VTABLE", "UI_ITEM_VTABLE_BYTES", "VT_TEXT", "VT_CONFIRM", "VT_RIGHT", "VT_LEFT")
+    )
+    if has_cfg:
+        cfg_vals = ", ".join([
+            f"0x{g.get('CONFIG_MENU_VTABLE', 0):x}ull",
+            f"0x{g.get('CONFIG_SET_TAB_COUNT', 0):x}ull",
+            f"0x{g.get('CONFIG_SET_CHILD_VISIBLE', 0):x}ull",
+            f"0x{g.get('CONFIG_SET_HELP_MID', 0):x}ull",
+            f"0x{g.get('CONFIG_MENU_REG', 0):x}ull",
+            f"0x{g.get('CONFIG_TAB_MAX_OFF', 0):x}u",
+            f"0x{g.get('CONFIG_CUR_TAB_OFF', 0):x}u",
+            f"0x{g.get('CONFIG_LAYOUT_OFF', 0):x}u",
+            f"0x{g.get('CONFIG_ITEM_CAT_OFF', 0):x}u",
+            f"0x{g.get('CONFIG_ITEM_PANE_OFF', 0):x}u",
+            f"0x{g.get('VT_SET_PANE', 0):x}u",
+            f"0x{g.get('CONFIG_VANILLA_TABS', 0):x}u",
+            f"0x{g.get('CONFIG_TITLE_IDX_REG', 0):x}u",
+            f"0x{g.get('CONFIG_TITLE_MID_REG', 0):x}u",
+            f"0x{g.get('CONFIG_TITLE_OUT_REG', 0):x}u",
+            f"0x{g.get('CONFIG_HIDE_PANE_VA', 0):x}ull",
+            f"0x{g.get('CONFIG_HELP_PANE_VA', 0):x}ull",
+            f"0x{g.get('CONFIG_HEADER_BUILD_PANE', 0):x}ull" if has_hdr else "0ull",
+            f"0x{g.get('CONFIG_SET_TEXT_RAW', 0):x}ull" if has_hdr else "0ull",
+            f"0x{g.get('CONFIG_HEADER_TITLE_PANE_VA', 0):x}ull" if has_hdr else "0ull",
+            f"0x{g.get('VT_POST_ATTACH', 0):x}u" if has_hdr else "0u",
+            f"0x{g.get('VT_IS_FIXED_POS', 0):x}u" if has_fp else "0u",
+        ])
+    else:
+        cfg_vals = "0"
+    return (
+        f'{{"{bid}", 0x{prof["main"]["text_size"]:x}ull, 0x{g.get("MENU_RESUME", 0):x}ull, '
+        f'0x{g.get("MENU_RESUME_INSN", 0):x}u, 0x{g.get("SYSTEM_MENU_REG", 0):x}ull, '
+        f'{{{menu_vals}}}, {{{cfg_vals}}}, {has_cfg}u, {has_hdr}u, {has_fp}u, {has_rel}u, {{{rel_init}}}}}'
+    )
+
+
 def generate_headers():
     """Writes build/nx/gen[_dyn]/fefw_sdk_offsets.h and fefw_game_offsets.h from the game profile."""
     sdk = PROFILE["sdk"]
@@ -689,6 +743,7 @@ def generate_headers():
     game_lines = [
         "// Generated from the game profile. Do not edit.",
         "#pragma once",
+        f'#define FEFW_MAIN_BUILD_ID "{PROFILE["main"]["build_id"].lower()}"',
         f"#define FEFW_MAIN_TEXT_SIZE 0x{PROFILE['main']['text_size']:x}ull",
     ]
     for k, v in sorted(PROFILE["game"].items()):

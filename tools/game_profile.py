@@ -93,16 +93,38 @@ def reliance_header(patches):
     return f"#define FEFW_RELIANCE_LOADS {sites}\n"
 
 
-def write_pc_profile(profile, directory):
-    """The launcher patches main before lifting. Request inline sites as evidence of a fresh Set up."""
-    patches = reliance_patches(profile)
+def write_pc_profile(profiles, directory):
+    """The launcher patches main before lifting. Request inline sites as evidence of a fresh Set up.
+
+    Accepts either a single profile dict (legacy) or a list of profile dicts for multi-version PC builds.
+    """
+    prof_list = [profiles] if isinstance(profiles, dict) else list(profiles)
     os.makedirs(directory, exist_ok=True)
-    header = reliance_header(patches)
-    if patches:
+
+    # Clean up any previously generated reliance*.pchtxt / reliance*.sites in `directory`.
+    for fname in os.listdir(directory):
+        if fname.startswith("reliance") and (fname.endswith(".pchtxt") or fname.endswith(".sites")):
+            os.remove(os.path.join(directory, fname))
+
+    valid = []
+    seen_bids = set()
+    for profile in prof_list:
+        patches = reliance_patches(profile)
+        if not patches:
+            continue
         bid = profile["main"]["build_id"].lower()
+        if bid in seen_bids:
+            continue
+        seen_bids.add(bid)
         base = profile["game"].get("PC_MAIN_BASE")
         if not base or base % 4 or not 0 < base < (1 << 64) - profile["main"]["text_size"]:
             raise SystemExit("[!] PC Reliance patch needs game.PC_MAIN_BASE")
+        valid.append((bid, base, patches))
+
+    header = ""
+    if len(valid) == 1:
+        bid, base, patches = valid[0]
+        header += reliance_header(patches)
         header += f'#define FEFW_RELIANCE_BUILD_ID "{bid}"\n'
         with open(os.path.join(directory, "reliance.pchtxt"), "w", encoding="ascii", newline="\n") as f:
             f.write(f"@nsobid-{bid}\n@flag offset_shift 0x100\n@enabled\n")
@@ -112,11 +134,21 @@ def write_pc_profile(profile, directory):
             f.write(f"@nsobid {bid}\n")
             for va, _ in patches:
                 f.write(f"inline 0x{base + va + 4:x}\n")
-    else:
-        for name in ("reliance.pchtxt", "reliance.sites"):
-            path = os.path.join(directory, name)
-            if os.path.isfile(path):
-                os.remove(path)
+    elif len(valid) > 1:
+        entries = []
+        for bid, base, patches in valid:
+            short = bid[:16]
+            sites = ", ".join(f"{{0x{va:x}u, 0x{word:x}u}}" for va, word in patches)
+            entries.append(f'{{"{bid}", {{{sites}}}}}')
+            with open(os.path.join(directory, f"reliance_{short}.pchtxt"), "w", encoding="ascii", newline="\n") as f:
+                f.write(f"@nsobid-{bid}\n@flag offset_shift 0x100\n@enabled\n")
+                for va, word in patches:
+                    f.write(f"{va:08X} {struct.pack('<I', word).hex().upper()}\n")
+            with open(os.path.join(directory, f"reliance_{short}.sites"), "w", encoding="ascii", newline="\n") as f:
+                f.write(f"@nsobid {bid}\n")
+                for va, _ in patches:
+                    f.write(f"inline 0x{base + va + 4:x}\n")
+        header += "#define FEFW_RELIANCE_PROFILES " + ", ".join(entries) + "\n"
     with open(os.path.join(directory, "fefw_pc_profile.h"), "w", encoding="ascii") as f:
         f.write("// Generated from the game profile. Do not edit.\n#pragma once\n" + header)
 
@@ -202,12 +234,14 @@ def main():
     h.add_argument("profile", help="profile file or encoded text")
     pc = sub.add_parser("pc", help="generate PC patch files and the DLL header")
     pc.add_argument("directory")
-    pc.add_argument("--profile", default=os.environ.get("FEFW_GAME_PROFILE"))
+    pc.add_argument("--profile", action="append", default=None,
+                    help="profile file or encoded text (repeatable for multi-version PC builds)")
     args = ap.parse_args()
     if args.cmd == "pc":
-        if not args.profile:
+        specs = args.profile or ([os.environ["FEFW_GAME_PROFILE"]] if os.environ.get("FEFW_GAME_PROFILE") else [])
+        if not specs:
             ap.error("pass --profile or set FEFW_GAME_PROFILE")
-        write_pc_profile(load(args.profile), args.directory)
+        write_pc_profile([load(s) for s in specs], args.directory)
     elif args.cmd == "hash":
         print(fingerprint(load(args.profile)))
     else:
