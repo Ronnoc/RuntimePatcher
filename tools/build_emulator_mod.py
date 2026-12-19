@@ -86,7 +86,8 @@ def write_build_version_header():
 # Game-build-specific values (addresses, hooks): from --game-exefs + --hooks, or a saved --profile.
 HOOKS_FILE = os.environ.get("FEFW_GAME_HOOKS")
 PROFILE_SPEC = os.environ.get("FEFW_GAME_PROFILE")
-PROFILE = None           # loaded game profile (tools/game_profile.py)
+PROFILE = None           # primary game profile (tools/game_profile.py)
+PROFILES = []            # every supported game version; PROFILES[0] is PROFILE
 PROFILE_FROM_EXEFS = False
 _ALL_EXPORTS = None      # every export of the game modules (only with the game exefs)
 _ARGS = None             # parsed command line (profile options), for on-demand profile loading
@@ -555,7 +556,8 @@ def link(lld: str, objs, out_elf: str):
     vscript = os.path.join(BUILD_DIR, f"exports{suf}.map")
     if LOADER == "nro":
         # every entry point the main bootstrap looks up by name (PLT redirects + static/hybrid profile mid-hooks)
-        mid_exps = nro_bootstrap.mid_hook_exports(PROFILE["mid_hooks"]) if HOOK_MODE in ("static", "hybrid") else []
+        mid_exps = nro_bootstrap.mid_hook_exports(
+            max((p["mid_hooks"] for p in PROFILES), key=len)) if HOOK_MODE in ("static", "hybrid") else []
         exports = [exp for _imp, exp in nro_bootstrap.PLT_HOOKS] + mid_exps + ["fefw_nx_module_init"]
     else:
         exports = ["_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm",
@@ -627,6 +629,13 @@ def validate_imports(out_elf: str, *, quiet: bool = False, record: bool = False)
         for mod, names in sorted(used.items()):
             lines.append(f"    imports from {mod}: {len(names)} ({', '.join(sorted(names)[:12])}{' ...' if len(names) > 12 else ''})")
         _log("\n".join(lines))
+    if record:
+        # The other versions come from saved profiles: they must export what the runtime imports as well.
+        for prof in PROFILES[1:]:
+            gone = sorted(n for names in used.values() for n in names if n not in prof["exports"])
+            if gone:
+                raise SystemExit(f"[!] game profile {prof['main']['build_id'][:16]} does not record these imports: "
+                                 f"{gone}. Make it again (tools/game_profile.py extract)")
     if missing:
         lines = ["[!] unresolved imports (not exported by any game module):"] + [f"      {n}" for n in sorted(missing)]
         _log("\n".join(lines))
@@ -666,119 +675,148 @@ SDK_FS_SYMBOLS = [
 GEN_DIR = os.path.join(BUILD_DIR, "gen")
 
 
+# Profile "game" names -> fields of FefwMenuConfig / FefwConfigTabConfig (plugin_host_core.h), in declaration order.
+MENU_FIELDS = [
+    ("ui_heap_got", "UI_HEAP_GOT"), ("ui_alloc", "UI_ALLOC"), ("ui_submenu", "UI_SUBMENU"),
+    ("ui_add_item", "UI_ADD_ITEM"), ("ui_refresh", "UI_REFRESH"), ("ui_item_vtable", "UI_ITEM_VTABLE"),
+    ("ui_item_vtable_bytes", "UI_ITEM_VTABLE_BYTES"), ("vt_text", "VT_TEXT"), ("vt_confirm", "VT_CONFIRM"),
+    ("vt_right", "VT_RIGHT"), ("vt_left", "VT_LEFT"),
+]
+CONFIG_FIELDS = [
+    ("config_menu_vtable", "CONFIG_MENU_VTABLE"), ("config_set_tab_count", "CONFIG_SET_TAB_COUNT"),
+    ("config_set_child_visible", "CONFIG_SET_CHILD_VISIBLE"), ("config_set_help_mid", "CONFIG_SET_HELP_MID"),
+    ("config_menu_reg", "CONFIG_MENU_REG"), ("config_tab_max_off", "CONFIG_TAB_MAX_OFF"),
+    ("config_cur_tab_off", "CONFIG_CUR_TAB_OFF"), ("config_layout_off", "CONFIG_LAYOUT_OFF"),
+    ("config_item_cat_off", "CONFIG_ITEM_CAT_OFF"), ("config_item_pane_off", "CONFIG_ITEM_PANE_OFF"),
+    ("vt_set_pane", "VT_SET_PANE"), ("vanilla_tab_count", "CONFIG_VANILLA_TABS"),
+    ("config_title_idx_reg", "CONFIG_TITLE_IDX_REG"), ("config_title_mid_reg", "CONFIG_TITLE_MID_REG"),
+    ("config_title_out_reg", "CONFIG_TITLE_OUT_REG"), ("config_hide_pane_va", "CONFIG_HIDE_PANE_VA"),
+    ("config_help_pane_va", "CONFIG_HELP_PANE_VA"),
+]
+CONFIG_HEADER_FIELDS = [  # optional, all or none
+    ("config_header_build_pane", "CONFIG_HEADER_BUILD_PANE"), ("config_set_text_raw", "CONFIG_SET_TEXT_RAW"),
+    ("config_header_title_pane_va", "CONFIG_HEADER_TITLE_PANE_VA"), ("vt_post_attach", "VT_POST_ATTACH"),
+]
+CONFIG_FIXED_POS_FIELDS = [("vt_is_fixed_pos", "VT_IS_FIXED_POS")]
+
+
 def _format_nx_profile_entry(prof):
+    """C++ initializer of one game version (struct NxGameProfile in nx/src/nx_game_hooks.cpp)."""
     g = prof["game"]
-    bid = prof["main"]["build_id"].lower()
-    has_cfg = 1 if "CONFIG_MENU_VTABLE" in g else 0
-    has_hdr = 1 if (
-        has_cfg
-        and "CONFIG_HEADER_BUILD_PANE" in g
-        and "CONFIG_SET_TEXT_RAW" in g
-        and "CONFIG_HEADER_TITLE_PANE_VA" in g
-        and "VT_POST_ATTACH" in g
-    ) else 0
-    has_fp = 1 if (has_cfg and "VT_IS_FIXED_POS" in g) else 0
+    main = prof["main"]
+
+    def fields(table):
+        missing = [k for _f, k in table if k not in g]
+        if missing:
+            raise SystemExit(f"[!] game profile {main['build_id'][:16]} lacks game values: {missing}")
+        return [f".{f} = 0x{g[k]:x}" for f, k in table]
+
+    fields([("", "MENU_RESUME"), ("", "MENU_RESUME_INSN"), ("", "SYSTEM_MENU_REG")])
+    has_cfg = "CONFIG_MENU_VTABLE" in g
+    has_hdr = has_cfg and all(k in g for _f, k in CONFIG_HEADER_FIELDS)
+    has_fp = has_cfg and "VT_IS_FIXED_POS" in g
+    cfg = fields(CONFIG_FIELDS) if has_cfg else []
+    cfg += fields(CONFIG_HEADER_FIELDS) if has_hdr else []
+    cfg += fields(CONFIG_FIXED_POS_FIELDS) if has_fp else []
     patches = game_profile.reliance_patches(prof)
-    has_rel = 1 if patches else 0
-    rel_init = ", ".join(f"{{0x{va:x}u, 0x{w:x}u}}" for va, w in patches) if patches else "{0,0},{0,0},{0,0},{0,0}"
-    menu_vals = ", ".join(
-        f"0x{g.get(k, 0):x}ull"
-        for k in ("UI_HEAP_GOT", "UI_ALLOC", "UI_SUBMENU", "UI_ADD_ITEM", "UI_REFRESH",
-                  "UI_ITEM_VTABLE", "UI_ITEM_VTABLE_BYTES", "VT_TEXT", "VT_CONFIRM", "VT_RIGHT", "VT_LEFT")
-    )
-    if has_cfg:
-        cfg_vals = ", ".join([
-            f"0x{g.get('CONFIG_MENU_VTABLE', 0):x}ull",
-            f"0x{g.get('CONFIG_SET_TAB_COUNT', 0):x}ull",
-            f"0x{g.get('CONFIG_SET_CHILD_VISIBLE', 0):x}ull",
-            f"0x{g.get('CONFIG_SET_HELP_MID', 0):x}ull",
-            f"0x{g.get('CONFIG_MENU_REG', 0):x}ull",
-            f"0x{g.get('CONFIG_TAB_MAX_OFF', 0):x}u",
-            f"0x{g.get('CONFIG_CUR_TAB_OFF', 0):x}u",
-            f"0x{g.get('CONFIG_LAYOUT_OFF', 0):x}u",
-            f"0x{g.get('CONFIG_ITEM_CAT_OFF', 0):x}u",
-            f"0x{g.get('CONFIG_ITEM_PANE_OFF', 0):x}u",
-            f"0x{g.get('VT_SET_PANE', 0):x}u",
-            f"0x{g.get('CONFIG_VANILLA_TABS', 0):x}u",
-            f"0x{g.get('CONFIG_TITLE_IDX_REG', 0):x}u",
-            f"0x{g.get('CONFIG_TITLE_MID_REG', 0):x}u",
-            f"0x{g.get('CONFIG_TITLE_OUT_REG', 0):x}u",
-            f"0x{g.get('CONFIG_HIDE_PANE_VA', 0):x}ull",
-            f"0x{g.get('CONFIG_HELP_PANE_VA', 0):x}ull",
-            f"0x{g.get('CONFIG_HEADER_BUILD_PANE', 0):x}ull" if has_hdr else "0ull",
-            f"0x{g.get('CONFIG_SET_TEXT_RAW', 0):x}ull" if has_hdr else "0ull",
-            f"0x{g.get('CONFIG_HEADER_TITLE_PANE_VA', 0):x}ull" if has_hdr else "0ull",
-            f"0x{g.get('VT_POST_ATTACH', 0):x}u" if has_hdr else "0u",
-            f"0x{g.get('VT_IS_FIXED_POS', 0):x}u" if has_fp else "0u",
-        ])
-    else:
-        cfg_vals = "0"
-    return (
-        f'{{"{bid}", 0x{prof["main"]["text_size"]:x}ull, 0x{g.get("MENU_RESUME", 0):x}ull, '
-        f'0x{g.get("MENU_RESUME_INSN", 0):x}u, 0x{g.get("SYSTEM_MENU_REG", 0):x}ull, '
-        f'{{{menu_vals}}}, {{{cfg_vals}}}, {has_cfg}u, {has_hdr}u, {has_fp}u, {has_rel}u, {{{rel_init}}}}}'
-    )
+    sites = [f'{{"{name}", 0x{va:x}, 0x{insn:x}u}}' for name, va, insn in prof["mid_hooks"]]
+    parts = [
+        f'.build_id = "{main["build_id"].lower()}"',
+        f".main_mod0 = 0x{main['mod0']:x}u",
+        f".main_text_size = 0x{main['text_size']:x}",
+        f".menu_resume = 0x{g['MENU_RESUME']:x}",
+        f".menu_resume_insn = 0x{g['MENU_RESUME_INSN']:x}u",
+        f".system_menu_reg = {g['SYSTEM_MENU_REG']}",
+        f".menu = {{{', '.join(fields(MENU_FIELDS))}}}",
+        f".config_tab = {{{', '.join(cfg)}}}",
+        f".has_config_tab = {int(has_cfg)}",
+        f".has_config_header = {int(has_hdr)}",
+        f".has_fixed_pos = {int(has_fp)}",
+        f".has_reliance = {int(bool(patches))}",
+        f".reliance_loads = {{{', '.join(f'{{0x{va:x}u, 0x{w:x}u}}' for va, w in patches)}}}",
+        f".mid_hook_count = {len(sites)}",
+        f".mid_hooks = {{{', '.join(sites)}}}",
+    ]
+    fb = "".join(f'"{n}", ' for n in prof.get("static_fallback_plugins", []))
+    parts.append(f".static_fallback_plugins = {{{fb}nullptr}}")
+    return "{" + ", ".join(parts) + "}"
+
+
+def _sdk_variants():
+    """Distinct sdk modules of the supported versions (usually one), identified by their MOD0 offset."""
+    out = {}
+    for prof in PROFILES:
+        sdk = prof["sdk"]
+        missing = [n for n in SDK_FS_SYMBOLS if n not in sdk["syms"]]
+        if missing:
+            raise SystemExit(f"[!] game profile lacks sdk symbols: {missing}")
+        offs = [sdk["syms"][n] for n in SDK_FS_SYMBOLS]
+        if out.setdefault(sdk["mod0"], offs) != offs:
+            raise SystemExit("[!] two game profiles have different sdk modules that cannot be told apart")
+    return out
 
 
 def generate_headers():
-    """Writes build/nx/gen[_dyn]/fefw_sdk_offsets.h and fefw_game_offsets.h from the game profile."""
-    sdk = PROFILE["sdk"]
-    missing = [n for n in SDK_FS_SYMBOLS if n not in sdk["syms"]]
-    if missing:
-        raise SystemExit(f"[!] game profile lacks sdk symbols: {missing}")
+    """Writes build/nx/gen[_dyn]/fefw_sdk_offsets.h and fefw_game_offsets.h from the game profile(s)."""
+    sdks = _sdk_variants()
     gdir = _gen_dir()
     os.makedirs(gdir, exist_ok=True)
     sdk_lines = [
         "// Generated from the game profile. Do not edit.",
         "#pragma once",
-        f"#define FEFW_SDK_MOD0_OFFSET 0x{sdk['mod0']:x}u",
-        "struct FefwSdkSym { const char* name; unsigned long long offset; };",
-        "static const FefwSdkSym kFefwSdkSyms[] = {",
+        f"#define FEFW_SDK_SYM_COUNT {len(SDK_FS_SYMBOLS)}",
+        "static const char* const kFefwSdkSymNames[FEFW_SDK_SYM_COUNT] = {",
     ]
-    for n in SDK_FS_SYMBOLS:
-        sdk_lines.append(f'    {{"{n}", 0x{sdk["syms"][n]:x}ull}},')
+    sdk_lines += [f'    "{n}",' for n in SDK_FS_SYMBOLS]
+    sdk_lines += [
+        "};",
+        "struct FefwSdk { unsigned mod0; unsigned long long offsets[FEFW_SDK_SYM_COUNT]; };",
+        "static const FefwSdk kFefwSdks[] = {",
+    ]
+    sdk_lines += [f"    {{0x{mod0:x}u, {{{', '.join(f'0x{o:x}ull' for o in offs)}}}}}," for mod0, offs in sdks.items()]
     sdk_lines.append("};")
     _write_text_if_changed(os.path.join(gdir, "fefw_sdk_offsets.h"), "\n".join(sdk_lines) + "\n")
 
     game_lines = [
         "// Generated from the game profile. Do not edit.",
         "#pragma once",
-        f'#define FEFW_MAIN_BUILD_ID "{PROFILE["main"]["build_id"].lower()}"',
-        f"#define FEFW_MAIN_TEXT_SIZE 0x{PROFILE['main']['text_size']:x}ull",
+        f"#define FEFW_MAX_MID_HOOKS {nro_bootstrap.MAX_MID_HOOKS}",
+        "// Array sizes of NxGameProfile: the largest supported version.",
+        f"#define FEFW_PROFILE_MID_HOOKS {max([1] + [len(p['mid_hooks']) for p in PROFILES])}",
+        "#define FEFW_PROFILE_FALLBACK_PLUGINS "
+        f"{1 + max(len(p.get('static_fallback_plugins', [])) for p in PROFILES)}",
+        "// One entry per supported game version.",
+        "#define FEFW_NX_PROFILES \\",
     ]
-    for k, v in sorted(PROFILE["game"].items()):
-        game_lines.append(f"#define FEFW_GAME_{k} 0x{v:x}ull")
-    patches = game_profile.reliance_patches(PROFILE)
-    if patches:
-        game_lines.append(game_profile.reliance_header(patches).rstrip())
-    names = "".join(f'"{name}", ' for name, _va, _insn in PROFILE["mid_hooks"])
-    sites = "".join(f'{{"{name}", 0x{va:x}ull, 0x{insn:x}u}}, ' for name, va, insn in PROFILE["mid_hooks"])
-    fb_plugins = "".join(f'"{name}", ' for name in PROFILE.get("static_fallback_plugins", []))
-    game_lines.append(f"#define FEFW_MAX_MID_HOOKS {nro_bootstrap.MAX_MID_HOOKS}")
-    game_lines.append(f'#define FEFW_MID_HOOK_NAMES {names}""')
-    game_lines.append(f"#define FEFW_MID_HOOK_SITES {sites}")
-    game_lines.append(f"#define FEFW_STATIC_FALLBACK_PLUGINS {fb_plugins}nullptr")
+    game_lines += [f"    {_format_nx_profile_entry(p)}, \\" for p in PROFILES]
+    game_lines.append("")
     _write_text_if_changed(os.path.join(gdir, "fefw_game_offsets.h"), "\n".join(game_lines) + "\n")
 
 
 def load_profile(args):
-    """Resolves the game profile: --profile / FEFW_GAME_PROFILE, else game exefs + hooks file."""
-    global PROFILE, PROFILE_FROM_EXEFS
+    """Resolves the supported game versions: --profile / FEFW_GAME_PROFILE, else game exefs + hooks file; plus any
+    --extra-profile / FEFW_EXTRA_PROFILES. The first one is the primary version."""
+    global PROFILE, PROFILES, PROFILE_FROM_EXEFS
     if PROFILE is not None:
         return
-    spec = args.profile or PROFILE_SPEC
+    specs = args.profile or ([PROFILE_SPEC] if PROFILE_SPEC else [])
     hooks = args.hooks or HOOKS_FILE
-    if spec:
-        PROFILE = game_profile.load(spec)
-        print(f"[+] game profile loaded (main {PROFILE['main']['build_id'][:16]}...)")
+    if specs:
+        profiles = [p for s in specs for p in game_profile.load_all(s)]
     elif hooks and os.path.isfile(os.path.join(GAME_EXEFS, "sdk")):
         sdk_syms = SDK_FS_SYMBOLS + [n for n in nro_bootstrap.SDK_SYMS.values() if n not in SDK_FS_SYMBOLS]
-        PROFILE = game_profile.from_exefs(GAME_EXEFS, game_profile.load_hooks(hooks), sdk_syms)
+        profiles = [game_profile.from_exefs(GAME_EXEFS, game_profile.load_hooks(hooks), sdk_syms)]
         PROFILE_FROM_EXEFS = True
         print(f"[+] game profile read from the game exefs + {os.path.basename(hooks)}")
     else:
         raise SystemExit("[!] no game profile: pass --profile <file> (or FEFW_GAME_PROFILE), or --game-exefs <dir> "
                          "with --hooks <file> (or FEFW_GAME_HOOKS)")
+    extra = args.extra_profile or [s for s in os.environ.get("FEFW_EXTRA_PROFILES", "").split(os.pathsep) if s]
+    profiles += [p for s in extra for p in game_profile.load_all(s)]
+    game_profile.validate_set(profiles)
+    PROFILES = profiles
+    PROFILE = profiles[0]
+    print(f"[+] game versions: {', '.join(p['main']['build_id'][:16] for p in PROFILES)}")
 
 
 def resolve_title_id(args) -> str:
@@ -797,8 +835,14 @@ def save_recorded_profile():
     if PROFILE_FROM_EXEFS:
         PROFILE["exports"] = dict(sorted(RECORDED_IMPORTS.items()))
         out = os.path.join(BUILD_DIR, "game_profile.json")
-        game_profile.save(PROFILE, out)
+        game_profile.save(PROFILES, out)
         print(f"[+] game profile saved: {out}\n    (one line for CI: python tools/game_profile.py encode <that file>)")
+
+
+def _profile_meta():
+    """version.json: which game versions the package supports, and what it was built from."""
+    return {"profile_sha256": game_profile.fingerprint(PROFILES),
+            "game_build_ids": [p["main"]["build_id"].lower() for p in PROFILES]}
 
 
 def resolve_vanilla_npdm():
@@ -843,13 +887,14 @@ def build_foundation(jobs: int):
         nso_tool.cmd_elf2nro(argparse.Namespace(elf=out_elf, out=nro))
         nso_tool.cmd_mknrr(argparse.Namespace(out=os.path.join(dst, NRO_BASENAME + ".nrr"), nro=[nro],
                                               program_id=TITLE_ID, format=1))
-        build_id, ips, _records, boot_nso = nro_bootstrap.build(
-            NX_DIR, os.path.join(BUILD_DIR, "boot" + _mode_suffix()), PROFILE,
+        patches, boot_nso = nro_bootstrap.build(
+            NX_DIR, os.path.join(BUILD_DIR, "boot" + _mode_suffix()), PROFILES,
             find_tool("clang"), find_tool("ld.lld"), hook_mode=HOOK_MODE,
         )
         os.makedirs(os.path.join(pkg, "exefs"), exist_ok=True)
-        with open(os.path.join(pkg, "exefs", build_id + ".ips"), "wb") as f:
-            f.write(ips)
+        for build_id, ips, _records in patches:
+            with open(os.path.join(pkg, "exefs", build_id + ".ips"), "wb") as f:
+                f.write(ips)
         shutil.copy2(boot_nso, os.path.join(pkg, "exefs", MODULE_NAME))
         if src_npdm:
             dst_npdm = os.path.join(pkg, "exefs", "main.npdm")
@@ -859,8 +904,7 @@ def build_foundation(jobs: int):
             print("[i] exefs/main.npdm omitted (not needed on emulators; pass --with-npdm or use npdm_patcher "
                   "only for strict KAC kernels such as Atmosphere)")
         extra_meta = {"hook_mode": HOOK_MODE, "has_npdm": bool(src_npdm)}
-        if PROFILE:
-            extra_meta["profile_sha256"] = game_profile.fingerprint(PROFILE)
+        extra_meta.update(_profile_meta())
         fefw_version.write_version_json(os.path.join(pkg, "version.json"), FOUNDATION_DIR, "switch", extra_meta)
         with open(os.path.join(pkg, "README.txt"), "w", encoding="utf-8") as f:
             if HOOK_MODE == "hybrid":
@@ -895,12 +939,12 @@ def build_foundation(jobs: int):
         return nro
     out_nso = os.path.join(pkg, "exefs", MODULE_NAME)
     nso_tool.cmd_elf2nso(argparse.Namespace(elf=out_elf, out=out_nso))
-    records = nro_bootstrap.reliance_records(PROFILE)
-    if records:
-        with open(os.path.join(pkg, "exefs", PROFILE["main"]["build_id"] + ".ips"), "wb") as f:
-            f.write(nro_bootstrap.ips32(records))
-    fefw_version.write_version_json(os.path.join(pkg, "version.json"), FOUNDATION_DIR, "switch",
-                                     {"profile_sha256": game_profile.fingerprint(PROFILE)} if PROFILE else None)
+    for prof in PROFILES:
+        records = nro_bootstrap.reliance_records(prof)
+        if records:
+            with open(os.path.join(pkg, "exefs", prof["main"]["build_id"].upper() + ".ips"), "wb") as f:
+                f.write(nro_bootstrap.ips32(records))
+    fefw_version.write_version_json(os.path.join(pkg, "version.json"), FOUNDATION_DIR, "switch", _profile_meta())
     with open(os.path.join(pkg, "README.txt"), "w", encoding="utf-8") as f:
         f.write(f"FEFW RuntimePatcher {VERSION} (static subsdk9 loader)\n"
                 "Required by every FEFW class mod. Copy this folder next to the class mod folders in\n"
@@ -1315,20 +1359,18 @@ def install_into_game_exefs(nso_path: str):
 
 
 def check_main_ips_overlap(load_dir: str):
-    ours = glob.glob(os.path.join(load_dir, FOUNDATION_PKG, "exefs", "*.ips"))
-    if not ours:
-        return
-    mine = nro_bootstrap.ips_ranges(ours[0])
-    name = os.path.basename(ours[0])
-    for other in glob.glob(os.path.join(load_dir, "*", "exefs", name)):
-        if os.path.dirname(os.path.dirname(other)) == os.path.join(load_dir, FOUNDATION_PKG):
-            continue
-        hits = [(a, b) for a, b in nro_bootstrap.ips_ranges(other) for c, d in mine if a < d and c < b]
-        mod = os.path.basename(os.path.dirname(os.path.dirname(other)))
-        if hits:
-            print(f"    [!] main IPS of '{mod}' overlaps ours at {[hex(a) for a, _ in hits[:5]]}")
-        else:
-            print(f"    [=] no overlap with main IPS of '{mod}'")
+    for path in sorted(glob.glob(os.path.join(load_dir, FOUNDATION_PKG, "exefs", "*.ips"))):
+        mine = nro_bootstrap.ips_ranges(path)
+        name = os.path.basename(path)
+        for other in glob.glob(os.path.join(load_dir, "*", "exefs", name)):
+            if os.path.dirname(os.path.dirname(other)) == os.path.join(load_dir, FOUNDATION_PKG):
+                continue
+            hits = [(a, b) for a, b in nro_bootstrap.ips_ranges(other) for c, d in mine if a < d and c < b]
+            mod = os.path.basename(os.path.dirname(os.path.dirname(other)))
+            if hits:
+                print(f"    [!] main IPS of '{mod}' ({name[:16]}) overlaps ours at {[hex(a) for a, _ in hits[:5]]}")
+            else:
+                print(f"    [=] no overlap with main IPS of '{mod}' ({name[:16]})")
 
 
 def check_main_npdm_overlap(load_dir: str):
@@ -1493,8 +1535,12 @@ def main():
     ap.add_argument("--mods-dir", action="append", help="mod source folder (repeatable; default ./mods)")
     ap.add_argument("--out-dir", help="root for release/emulator_ready/ (default: this repo)")
     ap.add_argument("--hooks", help="game hooks file used with --game-exefs (default: $FEFW_GAME_HOOKS)")
-    ap.add_argument("--profile", help="saved game profile, file or encoded text (default: $FEFW_GAME_PROFILE); "
-                                      "replaces --game-exefs/--hooks")
+    ap.add_argument("--profile", action="append",
+                    help="saved game profile or bundle, file or encoded text (default: $FEFW_GAME_PROFILE); replaces "
+                         "--game-exefs/--hooks. Repeat it to support several game versions, primary first")
+    ap.add_argument("--extra-profile", action="append",
+                    help="saved profile of one more game version to support besides --game-exefs/--hooks or --profile "
+                         "(repeatable; default: $FEFW_EXTRA_PROFILES, a path list)")
     ap.add_argument("--title-id", help="game title id, 16 hex digits (default: $FEFW_TITLE_ID, else the game "
                                        "profile / hooks file)")
     ap.add_argument("--clean", action="store_true", help="remove build/nx before building")

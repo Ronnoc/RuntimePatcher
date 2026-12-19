@@ -121,9 +121,10 @@ jobs:
           pc="pc/FEFW_RuntimePatcher"
           mkdir -p "$pc/exefs"
           cp build/host/Release/fefw_runtime_patcher.dll "$pc/exefs/"
-          if [ -f build/pc/reliance.pchtxt ]; then
-            cp build/pc/reliance.pchtxt build/pc/reliance.sites "$pc/exefs/"
-          fi
+          # reliance.* for one game version, reliance_<build id>.* for several.
+          shopt -s nullglob
+          rel=(build/pc/reliance*.pchtxt build/pc/reliance*.sites)
+          if [ ${#rel[@]} -gt 0 ]; then cp "${rel[@]}" "$pc/exefs/"; fi
           cp build/host/Release/version.json LICENSE LEGAL.md THIRD_PARTY_NOTICES.md "$pc/"
           (cd pc && 7z a -tzip "$GITHUB_WORKSPACE/FEFW_RuntimePatcher-pc-$VERSION.zip" FEFW_RuntimePatcher > /dev/null)
           git archive --format=zip --prefix="RuntimePatcher-$VERSION/" -o "RuntimePatcher-$VERSION-src.zip" HEAD

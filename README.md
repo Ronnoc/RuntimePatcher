@@ -103,6 +103,9 @@ python tools/build_emulator_mod.py all --deploy   # build foundation (NRO loader
   - `--hook-mode static`: legacy IPS-only mode (up to 144 static mid-hook sites in `main`'s `.text` tail cave; no
     dynamic SVCs or `main.npdm` required on any target).
   All three modes share the exact same unified `exefs/subsdk9` and plugin `.nro` files.
+- **Several game versions:** `--extra-profile <file>` (repeatable) adds more game versions to the same package: one
+  `.ips` per build id, and `subsdk9` and the runtime pick the running version. See
+  [docs/GAME_PROFILE.md](docs/GAME_PROFILE.md#several-game-versions).
   Atmosphere loads `subsdk9` from the add-on's exefs; Eden started from a loose exefs folder does not layer new exefs
   files, so deploy also copies `subsdk9` next to the game's `main` (`FEFW_GAME_EXEFS`). No rtld patch.
 - **Static loader (fallback):** `--loader static` installs `subsdk9` into the game's `exefs/`.
@@ -237,7 +240,8 @@ Releases are automated (`.github/workflows/auto-release.yml`, [`tools/release_pr
    runtime from the `FEFW_GAME_PROFILE` secret and publishes the release: emulator zip, PC DLL zip (`-pc-`), source
    archive, `SHA256SUMS` and that version's changelog. Versions like `1.0.0-rc.1` become pre-releases.
 
-The emulator zip's `version.json` records `profile_sha256`, the fingerprint of the game profile it was built from
+The emulator zip's `version.json` lists the supported game versions (`game_build_ids`) and records
+`profile_sha256`, the fingerprint of the game profile (or bundle of several versions) it was built from
 (`python tools/game_profile.py hash <profile>`), so a consumer can check a release matches its own hooks without the
 profile being published. A manual release still works: bump `VERSION` and the changelog, commit, push a `vX.Y.Z`
 tag. The Release workflow can also be run from the Actions tab (with a tag: re-publish it; without: artifact only).
