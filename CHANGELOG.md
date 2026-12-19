@@ -19,6 +19,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 - The bootstrap checks the sdk before it uses the profile's sdk offsets. With another sdk the game starts without
   the runtime and the log says why.
 - `version.json` of the Switch package lists the supported versions in `game_build_ids`.
+- Fixed inline hooks and the unsigned `Reliance.bin` pairs on ObeliskChamber. The PC DLL only looked for the lifted
+  site list as `<game id>.sites`; it now also finds `<executable name>.sites` and `ObeliskChamber.sites`.
 
 ## [0.7.3]
 

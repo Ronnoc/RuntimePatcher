@@ -9,6 +9,7 @@
 #include "fefw_foundation/dynpatch_arm64.h"
 #include "fefw_foundation/npdm_patcher.h"
 #include "fefw_foundation/game_table.h"
+#include "fefw_foundation/lifted_sites.h"
 #include "fefw_foundation/msbt_patcher.h"
 #include "fefw_foundation/plugin_host_core.h"
 #include "fefw_foundation/reliance.h"
@@ -3084,7 +3085,21 @@ static void test_dynpatch_aslr_span_exclusion() {
     CHECK(pick_va_gap(out, n, 0x3000, false) == 0ull);
 }
 
+static void test_lifted_site_table_paths() {
+    using fefw_foundation::lifted_site_table_paths;
+    using Paths = std::vector<std::string>;
+    CHECK((lifted_site_table_paths("C:\\g\\fefw.exe", "fefw") ==
+           Paths{"C:\\g/fefw.sites", "C:\\g/ObeliskChamber.sites"}));
+    // ObeliskChamber names the list after itself; a fefw.sites beside it belongs to another runtime
+    CHECK((lifted_site_table_paths("C:\\g\\ObeliskChamber.exe", "fefw") ==
+           Paths{"C:\\g/ObeliskChamber.sites", "C:\\g/fefw.sites"}));
+    CHECK((lifted_site_table_paths("/opt/g.v2/renamed", "fefw") ==
+           Paths{"/opt/g.v2/renamed.sites", "/opt/g.v2/fefw.sites", "/opt/g.v2/ObeliskChamber.sites"}));
+    CHECK(lifted_site_table_paths("", "fefw").empty());
+}
+
 int main() {
+    test_lifted_site_table_paths();
     test_table_roundtrip();
     test_upsert_appends();
     test_is_table_rejects_garbage();

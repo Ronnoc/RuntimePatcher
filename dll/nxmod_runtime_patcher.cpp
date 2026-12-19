@@ -20,6 +20,7 @@
 #include <string>
 #include <vector>
 
+#include "fefw_foundation/lifted_sites.h"
 #include "fefw_foundation/plugin_host_core.h"
 #include "fefw_foundation/reliance.h"
 #include "fefw_foundation/vfs_overlay.h"
@@ -369,22 +370,18 @@ std::vector<uint64_t> g_lifted_inline;
 std::vector<uint64_t> g_lifted_mid;
 std::vector<uint64_t> g_lifted_entry;
 
-std::string pc_get_exe_dir() {
+std::string pc_get_exe_path() {
 #ifdef _WIN32
     std::vector<wchar_t> buf(4096, L'\0');
     DWORD len = GetModuleFileNameW(nullptr, buf.data(), static_cast<DWORD>(buf.size()));
     if (len == 0 || len >= buf.size()) return {};
-    std::string full = narrow(buf.data());
-    size_t slash = full.find_last_of("\\/");
-    return slash != std::string::npos ? full.substr(0, slash) : std::string{};
+    return narrow(buf.data());
 #else
     char buf[4096];
     ssize_t len = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
     if (len <= 0) return {};
     buf[len] = '\0';
-    std::string full(buf);
-    size_t slash = full.find_last_of('/');
-    return slash != std::string::npos ? full.substr(0, slash) : std::string{};
+    return std::string(buf);
 #endif
 }
 
@@ -392,13 +389,22 @@ void load_lifted_sites(const NxModApi* nx_api) {
     if (g_lifted_sites_attempted) return;
     g_lifted_sites_attempted = true;
     const char* gid = (nx_api && nx_api->game_id && nx_api->game_id[0]) ? nx_api->game_id : nullptr;
-    std::string exe_dir = pc_get_exe_dir();
-    if (!gid || exe_dir.empty()) return;
+    if (!gid) return;
 
-    std::string path = exe_dir + "/" + std::string(gid) + ".sites";
-    FILE* f = pc_open_file(path, "rb");
+    std::string path, tried;
+    FILE* f = nullptr;
+    for (const std::string& candidate : fefw_foundation::lifted_site_table_paths(pc_get_exe_path(), gid)) {
+        f = pc_open_file(candidate, "rb");
+        if (f) {
+            path = candidate;
+            break;
+        }
+        tried += (tried.empty() ? "" : ", ") + candidate;
+    }
     if (!f) {
-        logf(1, "lifted site table not found at %s (inline site verification disabled)", path.c_str());
+        if (!tried.empty()) {
+            logf(1, "lifted site table not found, inline hooks are unavailable (tried %s)", tried.c_str());
+        }
         return;
     }
 
