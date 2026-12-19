@@ -23,6 +23,8 @@ All notable changes to this project are documented here. Versions follow [Semant
   site list as `<game id>.sites`; it now also finds `<executable name>.sites` and `ObeliskChamber.sites`.
 - The PC DLL now recognises the game version from its code when the lifted site list has no `@nsobid` line, as on
   EmblemWeave. Before, `Reliance.bin` was limited to 256 rows there and plugins assumed the first version they support.
+- `sarc_patches` members accept `"variants"`: replacements made for other game versions of the same archive member. The
+  runtime uses the one whose `base_size` / `base_crc32` matches. Older runtimes ignore the key.
 
 ## [0.7.3]
 

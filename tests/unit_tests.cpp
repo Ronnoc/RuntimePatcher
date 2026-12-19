@@ -2831,6 +2831,43 @@ static void test_bulk_target_and_sarc_conflict_warnings() {
     CHECK(!orig_warn_on_match);
     CHECK(missing_warn);
 
+    // "variants": the replacement made for the incoming version of the member is used, without a warning
+    {
+        char crc2_hex[16];
+        std::snprintf(crc2_hex, sizeof(crc2_hex), "0x%08x", crc32_ieee(third_party_lyt.data(), third_party_lyt.size()));
+        const std::string man_v = std::string(R"({ "id": "mod_v", "sarc_patches": { "/Layout/V.arc.zst": {
+          "blyt/Orig.bflyt": { "file": "A.bflyt", "base_size": 8, "base_crc32": ")") + crc_hex + R"(",
+            "variants": [ { "file": "B.bflyt" }, { "file": "B.bflyt", "base_size": 8, "base_crc32": ")" + crc2_hex + R"(" } ] } } } })";
+        HostFs vfs;
+        vfs.list_dir = [&](const std::string& dir, std::vector<HostDirEntry>& out) {
+            if (dir == "/v/GameData/Classes") { out = {{"mod_v.json", false}}; return true; }
+            return false;
+        };
+        vfs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+            if (p == "/v/GameData/Classes/mod_v.json") { out.assign(man_v.begin(), man_v.end()); return true; }
+            if (p == "/v/GameData/Classes/resources/A.bflyt") { out = repl_a; return true; }
+            if (p == "/v/GameData/Classes/resources/B.bflyt") { out = repl_b; return true; }
+            return false;
+        };
+        VfsOverlayPlan plan_v;
+        CHECK(plan_vfs_overlays({"/v"}, vfs, plan_v, &err));
+        CHECK(plan_v.runtime_warnings.size() == 1);  // the variant without a guard is refused
+        const std::vector<uint8_t> other_lyt = {'F','L','Y','T',0x55,0x55,0x55,0x55};
+        const struct { const std::vector<uint8_t>& in; const std::vector<uint8_t>& want; size_t warns; } cases[] = {
+            {orig_lyt, repl_a, 0}, {third_party_lyt, repl_b, 0}, {other_lyt, repl_a, 1}};
+        for (const auto& c : cases) {
+            const std::vector<uint8_t> arc = make_simple_sarc({{"blyt/Orig.bflyt", c.in}});
+            auto rd = [&](const std::string&, std::vector<uint8_t>& out) { out = arc; return true; };
+            std::vector<uint8_t> out_v;
+            std::vector<std::string> notes_v;
+            CHECK(synthesize_vfs_file(plan_v, "/Layout/V.arc.zst", rd, out_v, &err, &notes_v));
+            CHECK(std::search(out_v.begin(), out_v.end(), c.want.begin(), c.want.end()) != out_v.end());
+            size_t warns = 0;
+            for (const auto& n : notes_v) warns += n.find("[WARN]") != std::string::npos;
+            CHECK(warns == c.warns);
+        }
+    }
+
     // Mismatched incoming member (modified by earlier mod): warns and still applies replacement
     std::vector<uint8_t> out_mismatch;
     std::vector<std::string> notes_mismatch;

@@ -1347,16 +1347,19 @@ bool patch_sarc_files(const std::vector<uint8_t>& input_sarc_or_zst,
         const std::string target_label = vpath_label.empty() ? member_name : (vpath_label + "::" + member_name);
         const std::string mod_suffix = sp.mod_id.empty() ? std::string() : (" from '" + sp.mod_id + "'");
         if (it != entries.end()) {
-            if (notes && (sp.has_base_size || sp.has_base_crc32)) {
+            const std::vector<uint8_t>* new_bytes = &sp.bytes;
+            if (sp.has_guard() || !sp.variants.empty()) {
                 const size_t inc_size = it->data_size();
-                const bool size_mismatch = sp.has_base_size && (inc_size != sp.base_size);
-                uint32_t inc_crc = 0;
-                bool crc_mismatch = false;
-                if (sp.has_base_crc32) {
-                    inc_crc = crc32_ieee(it->data_ptr(), inc_size);
-                    crc_mismatch = (inc_crc != sp.base_crc32);
+                bool wants_crc = sp.has_base_crc32;
+                for (const auto& v : sp.variants) wants_crc = wants_crc || v.has_base_crc32;
+                const uint32_t inc_crc = wants_crc ? crc32_ieee(it->data_ptr(), inc_size) : 0;
+                bool matched = sp.has_guard() && sp.matches(inc_size, inc_crc);
+                for (size_t i = 0; !matched && i < sp.variants.size(); ++i) {
+                    if (!sp.variants[i].has_guard() || !sp.variants[i].matches(inc_size, inc_crc)) continue;
+                    new_bytes = &sp.variants[i].bytes;
+                    matched = true;
                 }
-                if (size_mismatch || crc_mismatch) {
+                if (!matched && notes && sp.has_guard()) {
                     std::string msg = "[WARN] sarc_patches: " + target_label +
                                       " was already modified by an earlier mod (incoming size=" +
                                       std::to_string(inc_size);
@@ -1368,7 +1371,7 @@ bool patch_sarc_files(const std::vector<uint8_t>& input_sarc_or_zst,
                     notes->push_back(std::move(msg));
                 }
             }
-            it->bytes = sp.bytes;
+            it->bytes = *new_bytes;
             it->view_ptr = nullptr;
             it->view_size = 0;
         } else {

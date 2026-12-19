@@ -81,6 +81,14 @@ struct SarcFilePatch {
     bool has_base_crc32 = false;
     uint32_t base_crc32 = 0;
     std::string mod_id;
+    // Replacements made for other versions of the base member. When the incoming member does not match the guard above
+    // but matches a variant's guard, that variant's bytes are used (no warning).
+    std::vector<SarcFilePatch> variants;
+
+    bool has_guard() const { return has_base_size || has_base_crc32; }
+    bool matches(size_t size, uint32_t crc32) const {
+        return (!has_base_size || size == base_size) && (!has_base_crc32 || crc32 == base_crc32);
+    }
 };
 
 // Replaces or inserts arbitrary member files inside a SARC archive (raw SARC or zstd-compressed .arc.zst).
