@@ -1699,7 +1699,9 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
 
         // Generic SARC archive member replacements/insertions:
         // "sarc_patches": { "/Layout/Common.arc.zst": {
-        //      "blyt/Foo.bflyt": "<file in resources/>" | { "file": "<file>", "base_size"?: N, "base_crc32"?: "0x..."|N } } }
+        //      "blyt/Foo.bflyt": "<file in resources/>" | { "file": "<file>", "base_size"?: N, "base_crc32"?: "0x..."|N,
+        //                         "variants"?: [ { "file", "base_size"?, "base_crc32"? } ] } } }
+        // "variants" holds replacements for other versions of the base member; the one whose guard matches is used.
         if (const auto* sp = m.manifest.get("sarc_patches"); sp && sp->is_obj()) {
             for (const auto& [vpath_raw, members] : sp->obj_val) {
                 if (!members.is_obj() || vpath_raw.empty()) continue;
@@ -1709,18 +1711,16 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
                     std::string res_file;
                     SarcFilePatch patch;
                     patch.mod_id = m.id;
-                    if (res_val.is_str()) {
-                        res_file = res_val.str_val;
-                    } else if (res_val.is_obj()) {
-                        res_file = res_val.str_or("file");
-                        if (const auto* bs = res_val.get("base_size"); bs && bs->is_num() && bs->int_val >= 0) {
-                            patch.has_base_size = true;
-                            patch.base_size = static_cast<size_t>(bs->int_val);
+                    // Optional guard: which version of the base member a replacement was made for.
+                    auto read_guard = [&](const auto& spec, SarcFilePatch& out) {
+                        if (const auto* bs = spec.get("base_size"); bs && bs->is_num() && bs->int_val >= 0) {
+                            out.has_base_size = true;
+                            out.base_size = static_cast<size_t>(bs->int_val);
                         }
-                        if (const auto* bc = res_val.get("base_crc32")) {
+                        if (const auto* bc = spec.get("base_crc32")) {
                             if (bc->is_num() && bc->int_val >= 0 && bc->int_val <= 0xFFFFFFFFll) {
-                                patch.has_base_crc32 = true;
-                                patch.base_crc32 = static_cast<uint32_t>(bc->int_val);
+                                out.has_base_crc32 = true;
+                                out.base_crc32 = static_cast<uint32_t>(bc->int_val);
                             } else if (bc->is_str()) {
                                 const std::string& s = bc->str_val;
                                 bool ok_hex = false;
@@ -1748,8 +1748,8 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
                                         }
                                     }
                                     if (ok_hex) {
-                                        patch.has_base_crc32 = true;
-                                        patch.base_crc32 = static_cast<uint32_t>(v);
+                                        out.has_base_crc32 = true;
+                                        out.base_crc32 = static_cast<uint32_t>(v);
                                     }
                                 }
                                 if (!ok_hex) {
@@ -1763,6 +1763,12 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
                                     "::" + member_name);
                             }
                         }
+                    };
+                    if (res_val.is_str()) {
+                        res_file = res_val.str_val;
+                    } else if (res_val.is_obj()) {
+                        res_file = res_val.str_or("file");
+                        read_guard(res_val, patch);
                     } else {
                         continue;
                     }
@@ -1770,6 +1776,20 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
                     std::vector<uint8_t> bytes;
                     if (read_mod_res(m, res_file, bytes) && !bytes.empty()) {
                         patch.bytes = std::move(bytes);
+                        if (const auto* vars = res_val.is_obj() ? res_val.get("variants") : nullptr; vars && vars->is_arr()) {
+                            for (const auto& vv : vars->arr_val) {
+                                SarcFilePatch alt;
+                                alt.mod_id = m.id;
+                                if (vv.is_obj()) read_guard(vv, alt);
+                                if (!alt.has_guard() || !read_mod_res(m, vv.str_or("file"), alt.bytes) || alt.bytes.empty()) {
+                                    plan.runtime_warnings.push_back(
+                                        "[WARN] sarc_patches: mod '" + m.id + "' has a variant without a usable file or guard for " +
+                                        vpath + "::" + member_name);
+                                    continue;
+                                }
+                                patch.variants.push_back(std::move(alt));
+                            }
+                        }
                         auto& slot_map = I.sarc_patches[vpath];
                         auto prev_it = slot_map.find(member_name);
                         if (prev_it != slot_map.end() && prev_it->second.mod_id != m.id) {

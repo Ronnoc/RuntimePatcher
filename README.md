@@ -60,7 +60,8 @@ To hear about new releases: on GitHub, **Watch > Custom > Releases**.
 - **Generic SARC member patching (`sarc_patches`).** Manifests can replace or insert arbitrary members inside
   SARC / `.arc.zst` archives (`"member": "file"` or `{"file": "...", "base_size"?: N, "base_crc32"?: "0x..."}`),
   emitting `[WARN]` diagnostics when two mods overwrite the same member or when an incoming base member has already
-  been modified by an earlier mod.
+  been modified by an earlier mod. `"variants": [{"file", "base_size"?, "base_crc32"?}]` adds replacements for other
+  game versions of the same member; the one whose guard matches the running game's member is used.
 - **Incremental voice stream index (`voice_index_patches`).** Manifests can register new audio clips into
   `Sound/V_*.bin` stream indices at runtime instead of shipping full copies of the index files.
 - **Vanilla data stays intact.** New table rows are appended; existing rows and indices are never moved.
