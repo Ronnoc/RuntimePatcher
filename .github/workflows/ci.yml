@@ -64,6 +64,7 @@ jobs:
           python tools/npdm_patcher.py --help > /dev/null
           python tests/test_npdm_patcher.py
           python tests/test_reliance.py
+          python tests/test_multi_profile.py
       - name: Version tool
         run: |
           python tests/test_fefw_version.py
