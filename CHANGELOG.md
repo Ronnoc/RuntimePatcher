@@ -9,7 +9,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
-<!-- release: minor -->
+## [0.8.0]
+
 - One build can now support several game versions on Switch and emulators too, not only on PC. The package has one
   `exefs/<main build id>.ips` per version, and the shared `subsdk9` and runtime pick the running version's
   addresses. Pass `--profile` more than once or add `--extra-profile`.
