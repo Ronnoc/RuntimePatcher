@@ -9,6 +9,9 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+- PC: `reliance.pchtxt` and `reliance.sites` write `@nsobid` with 32 or 40 hex digits (NSO zero padding trimmed),
+  so EmblemWeave's Set up no longer stops with `@nsobid needs 32 or 40 hexadecimal digits`.
+
 ## [0.8.0]
 
 - One build can now support several game versions on Switch and emulators too, not only on PC. The package has one
