@@ -102,6 +102,20 @@ jobs:
           echo 'C:\llvm\bin' >> "$GITHUB_PATH"
           /c/llvm/bin/clang --version | head -1
 
+      # musl's own server is sometimes down. The commit is pinned, so a mirror can only serve the same files;
+      # tools/fetch_third_party.py keeps a third_party/musl that is already there.
+      - name: Fetch musl headers
+        run: |
+          pin=0784374d561435f7c787a555aeab8ede699ed298  # v1.2.5
+          for url in https://git.musl-libc.org/git/musl https://github.com/kraj/musl; do
+            rm -rf third_party/musl
+            git clone -q --depth 1 --branch v1.2.5 "$url" third_party/musl || continue
+            [ "$(git -C third_party/musl rev-parse HEAD)" = "$pin" ] && echo "musl from $url" && exit 0
+            echo "::warning::$url does not serve the pinned musl commit"
+          done
+          rm -rf third_party/musl
+          echo "::error::could not fetch the pinned musl v1.2.5"; exit 1
+
       - name: Fetch third-party headers
         run: python tools/fetch_third_party.py
 
