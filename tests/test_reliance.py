@@ -37,10 +37,10 @@ class RelianceTests(unittest.TestCase):
             profile = game_profile.load(game_profile.encode(self.profile))
             game_profile.write_pc_profile(profile, root)
             self.assertEqual((root / "reliance.sites").read_text().splitlines(),
-                             ["@nsobid " + "ab" * 32, "inline 0x10024", "inline 0x1002c",
+                             ["@nsobid " + "ab" * 20, "inline 0x10024", "inline 0x1002c",
                               "inline 0x10034", "inline 0x1003c"])
             lines = (root / "reliance.pchtxt").read_text().splitlines()
-            self.assertEqual(lines[:3], ["@nsobid-" + "ab" * 32, "@flag offset_shift 0x100", "@enabled"])
+            self.assertEqual(lines[:3], ["@nsobid-" + "ab" * 20, "@flag offset_shift 0x100", "@enabled"])
             expected = bytearray(b"IPS32")
             for i, (va, word) in enumerate(self.loads):
                 data = struct.pack("<I", 0x79400000 | (word & 0x3fffff))

@@ -99,6 +99,16 @@ def reliance_header(patches):
     return f"#define FEFW_RELIANCE_LOADS {sites}\n"
 
 
+def _nsobid_text(bid: str) -> str:
+    """Format a 64-hex-digit NSO build ID for @nsobid directives (32 or 40 hex digits without NSO header zero padding)."""
+    low = bid.lower()
+    if len(low) == 64:
+        if low[32:] == "0" * 32:
+            return low[:32]
+        return low[:40]
+    return low
+
+
 def write_pc_profile(profiles, directory):
     """The launcher patches main before lifting. Request inline sites as evidence of a fresh Set up.
 
@@ -130,28 +140,30 @@ def write_pc_profile(profiles, directory):
     header = ""
     if len(valid) == 1:
         bid, base, patches = valid[0]
+        nsobid = _nsobid_text(bid)
         header += reliance_header(patches)
         header += f'#define FEFW_RELIANCE_BUILD_ID "{bid}"\n'
         with open(os.path.join(directory, "reliance.pchtxt"), "w", encoding="ascii", newline="\n") as f:
-            f.write(f"@nsobid-{bid}\n@flag offset_shift 0x100\n@enabled\n")
+            f.write(f"@nsobid-{nsobid}\n@flag offset_shift 0x100\n@enabled\n")
             for va, word in patches:
                 f.write(f"{va:08X} {struct.pack('<I', word).hex().upper()}\n")
         with open(os.path.join(directory, "reliance.sites"), "w", encoding="ascii", newline="\n") as f:
-            f.write(f"@nsobid {bid}\n")
+            f.write(f"@nsobid {nsobid}\n")
             for va, _ in patches:
                 f.write(f"inline 0x{base + va + 4:x}\n")
     elif len(valid) > 1:
         entries = []
         for bid, base, patches in valid:
             short = bid[:16]
+            nsobid = _nsobid_text(bid)
             sites = ", ".join(f"{{0x{va:x}u, 0x{word:x}u}}" for va, word in patches)
             entries.append(f'{{"{bid}", {{{sites}}}}}')
             with open(os.path.join(directory, f"reliance_{short}.pchtxt"), "w", encoding="ascii", newline="\n") as f:
-                f.write(f"@nsobid-{bid}\n@flag offset_shift 0x100\n@enabled\n")
+                f.write(f"@nsobid-{nsobid}\n@flag offset_shift 0x100\n@enabled\n")
                 for va, word in patches:
                     f.write(f"{va:08X} {struct.pack('<I', word).hex().upper()}\n")
             with open(os.path.join(directory, f"reliance_{short}.sites"), "w", encoding="ascii", newline="\n") as f:
-                f.write(f"@nsobid {bid}\n")
+                f.write(f"@nsobid {nsobid}\n")
                 for va, _ in patches:
                     f.write(f"inline 0x{base + va + 4:x}\n")
         header += "#define FEFW_RELIANCE_PROFILES " + ", ".join(entries) + "\n"

@@ -58,11 +58,19 @@ class MultiProfilePcTests(unittest.TestCase):
             self.assertTrue(os.path.isfile(os.path.join(td, f"reliance_{'a' * 16}.sites")))
             self.assertTrue(os.path.isfile(os.path.join(td, f"reliance_{'b' * 16}.pchtxt")))
             self.assertTrue(os.path.isfile(os.path.join(td, f"reliance_{'b' * 16}.sites")))
+            with open(os.path.join(td, f"reliance_{'a' * 16}.pchtxt"), encoding="ascii") as f:
+                self.assertEqual(f.readline().strip(), f"@nsobid-{'a' * 40}")
+            with open(os.path.join(td, f"reliance_{'a' * 16}.sites"), encoding="ascii") as f:
+                self.assertEqual(f.readline().strip(), f"@nsobid {'a' * 40}")
             with open(os.path.join(td, "fefw_pc_profile.h"), encoding="ascii") as f:
                 hdr = f.read()
             self.assertIn("FEFW_RELIANCE_PROFILES", hdr)
             self.assertIn("a" * 64, hdr)
             self.assertIn("b" * 64, hdr)
+
+    def test_nsobid_trims_zero_padding_to_32_or_40(self):
+        self.assertEqual(game_profile._nsobid_text("a" * 40 + "0" * 24), "a" * 40)
+        self.assertEqual(game_profile._nsobid_text("b" * 32 + "0" * 32), "b" * 32)
 
 
 NOP = 0xD503201F
