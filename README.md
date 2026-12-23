@@ -64,6 +64,15 @@ To hear about new releases: on GitHub, **Watch > Custom > Releases**.
   game versions of the same member; the one whose guard matches the running game's member is used.
 - **Incremental voice stream index (`voice_index_patches`).** Manifests can register new audio clips into
   `Sound/V_*.bin` stream indices at runtime instead of shipping full copies of the index files.
+- **Structural asset patches.** For files that used to need a full copy. Each one adds to whatever the game would
+  read, so several mods can extend one file; an entry that does not fit is skipped with a `[WARN]`.
+  - `bfcpx_patches`: `{"/Font/X.bfcpx": {"fallback_fonts": ["__Y.bffnt"]}}` appends fonts that supply missing glyphs.
+  - `bprop_patches`: `{"/Path/X.bprop": {"append": {"Item": [{...}]}, "unique_key"?: "Name", "key_order"?: [...]}}`
+    appends records to a list. Integers are raw u32, `{"f32": 1.5}` is a float, arrays are counted lists.
+  - `mapl_patches`: `{"/Map/X.mapl.zst": {"append_objects": [{"name", "model", "clone_from_model", "pos", "rot"?,
+    "scale"?}]}}` places objects; parent, flags and quality tags come from the first object with `clone_from_model`.
+  - `voice_bank_patches`: `{"/Sound/Data/Voice/X.elf.zst": [{"clone_from": "Abc0", "name": "Xyz0"}]}` copies a
+    character's voice entries to a new id.
 - **Vanilla data stays intact.** New table rows are appended; existing rows and indices are never moved.
 - **No game file changes.** The default loader is a small `main` IPS that loads `runtime_patcher.nro` through
   the game's own `nn::ro`. A static `subsdk9` loader is available as a fallback.

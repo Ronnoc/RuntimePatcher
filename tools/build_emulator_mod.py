@@ -444,7 +444,7 @@ def zstd_lib_dir() -> str:
 def collect_sources():
     zlib = zstd_lib_dir()
     cxx = [os.path.join(FOUNDATION_DIR, "src", f) for f in
-           ("game_table.cpp", "msbt_patcher.cpp", "bntx_patcher.cpp", "vfs_overlay.cpp", "plugin_host_core.cpp",
+           ("game_table.cpp", "msbt_patcher.cpp", "bntx_patcher.cpp", "asset_patcher.cpp", "vfs_overlay.cpp", "plugin_host_core.cpp",
             "version.cpp")]
     cxx += sorted(glob.glob(os.path.join(NX_DIR, "src", "*.cpp")))
     c = []
@@ -1262,7 +1262,8 @@ def build_mods(jobs: int = None):
         has_overlay = bool(
             m.get("classes") or m.get("table_patches") or m.get("msbt_patches") or m.get("bntx_patches")
             or m.get("sarc_patches") or m.get("file_aliases") or m.get("bntx_aliases") or m.get("voice_index_patches")
-            or m.get("zstd_deltas")
+            or m.get("zstd_deltas") or m.get("bfcpx_patches") or m.get("bprop_patches")
+            or m.get("mapl_patches") or m.get("voice_bank_patches")
         )
         if has_overlay:
             os.makedirs(classes_dir, exist_ok=True)

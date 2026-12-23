@@ -9,6 +9,10 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+- New manifest sections `bfcpx_patches`, `bprop_patches`, `mapl_patches` and `voice_bank_patches` extend composite
+  fonts, property archives, map layouts and voice banks in memory. Mods no longer have to ship full copies of these
+  files, and several mods can extend the same one. Older runtimes ignore the sections.
+
 ## [0.8.1]
 
 - PC: `reliance.pchtxt` and `reliance.sites` write `@nsobid` with 32 or 40 hex digits (NSO zero padding trimmed),
