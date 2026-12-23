@@ -34,6 +34,7 @@ add_library(fefw_class_foundation STATIC
     src/game_table.cpp
     src/msbt_patcher.cpp
     src/bntx_patcher.cpp
+    src/asset_patcher.cpp
     src/vfs_overlay.cpp
     src/plugin_host_core.cpp
     src/version.cpp

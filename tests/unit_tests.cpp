@@ -1,11 +1,14 @@
 // Unit tests for the FEFW RuntimePatcher host library. Self-contained: no game data required.
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <map>
+#include <set>
 #include <string>
 #include <vector>
 
+#include "fefw_foundation/asset_patcher.h"
 #include "fefw_foundation/dynpatch_arm64.h"
 #include "fefw_foundation/npdm_patcher.h"
 #include "fefw_foundation/game_table.h"
@@ -3154,7 +3157,248 @@ static void test_lifted_site_table_paths() {
     CHECK(lifted_site_table_paths("", "fefw").empty());
 }
 
+// Two mods extend one file through the overlay; `third_party` stands for a whole-file replacement below them.
+static std::vector<uint8_t> overlay_two_mods(const std::string& target, const std::string& json_a,
+                                             const std::string& json_b, const std::vector<uint8_t>& third_party) {
+    HostFs fs;
+    fs.read_file = [&](const std::string& p, std::vector<uint8_t>& out) {
+        const std::string* s = p == "/m1/GameData/Classes/a.json" ? &json_a
+                             : p == "/m2/GameData/Classes/b.json" ? &json_b : nullptr;
+        if (!s) return false;
+        out.assign(s->begin(), s->end());
+        return true;
+    };
+    fs.list_dir = [&](const std::string& d, std::vector<HostDirEntry>& out) {
+        out.clear();
+        if (d == "/m1/GameData/Classes") out.push_back(HostDirEntry{"a.json", false});
+        if (d == "/m2/GameData/Classes") out.push_back(HostDirEntry{"b.json", false});
+        return !out.empty();
+    };
+    VfsOverlayPlan plan;
+    std::string err;
+    std::vector<uint8_t> out;
+    CHECK(plan_vfs_overlays({"/m1", "/m2"}, fs, plan, &err));
+    CHECK(plan.targets(target) && !plan.is_bulk_target(target));
+    auto read_base = [&](const std::string& vp, std::vector<uint8_t>& o) {
+        o = third_party;
+        return vp == target;
+    };
+    CHECK(synthesize_vfs_file(plan, target, read_base, out, &err));
+    return out;
+}
+
+static bool contains(const std::vector<uint8_t>& b, const std::string& s) {
+    return std::search(b.begin(), b.end(), s.begin(), s.end()) != b.end();
+}
+
+static void test_bfcpx_patches_stack() {
+    std::vector<uint8_t> base = {'F', 'C', 'P', 'X', 0xFF, 0xFE, 0x14, 0, 0, 0, 3, 9};
+    for (uint32_t v : {0u, 1u, 4u, 0u, 0x20u, 2u, 0x10u, 0u, 0xDFFFu, 0xE240u, 0xFFFFu}) put_u32(base, v);
+    for (char c : std::string("__A.bffnt")) base.push_back(static_cast<uint8_t>(c));
+    base.resize(base.size() + 3, 0);
+    for (int i = 0; i < 4; ++i) base[12 + i] = static_cast<uint8_t>(base.size() >> (8 * i));
+
+    const auto out = overlay_two_mods("/Font/X.bfcpx",
+        R"({"id":"a","bfcpx_patches":{"/Font/X.bfcpx":{"fallback_fonts":["__B.bffnt"]}}})",
+        R"({"id":"b","bfcpx_patches":{"/Font/X.bfcpx":{"fallback_fonts":["__B.bffnt","__C.bffnt"]}}})", base);
+    CHECK(get_u32(out, 12) == out.size());
+    // root pair {pair {A, B}, C}: A keeps priority, the duplicate B is added once.
+    const size_t root = 0x18;
+    CHECK(get_u32(out, root) == 2);
+    const size_t inner = root + get_u32(out, root + 4), c = root + get_u32(out, root + 8);
+    CHECK(get_u32(out, inner) == 2 && get_u32(out, c) == 0);
+    const size_t a = inner + get_u32(out, inner + 4), b = inner + get_u32(out, inner + 8);
+    auto name = [&](size_t n) { return std::string(reinterpret_cast<const char*>(out.data() + n + get_u32(out, n + 4))); };
+    CHECK(name(a) == "__A.bffnt" && name(b) == "__B.bffnt" && name(c) == "__C.bffnt");
+    std::vector<uint8_t> bad(base.begin(), base.begin() + 0x30), x;
+    CHECK(!patch_bfcpx_fallback(bad, {"__B.bffnt"}, x));
+}
+
+static uint32_t ut_fnv1(const uint8_t* p, size_t n) {
+    uint32_t h = 0x811C9DC5u;
+    while (n--) h = (h * 0x01000193u) ^ *p++;
+    return h;
+}
+
+static void test_bprop_patches_stack() {
+    // Empty list "Item": root node -> directory {hash("Item"), count}
+    std::vector<uint8_t> base;
+    const std::string item = "Item";
+    for (uint32_t v : {0xCDEFBCDDu, 16u, 0u, 0u, 0u, 0u, 0u, 0u, 40u | 1u << 24, 0u}) put_u32(base, v);
+    put_u32(base, ut_fnv1(reinterpret_cast<const uint8_t*>(item.data()), item.size()));
+    put_u32(base, 36);
+    const uint32_t sum = ut_fnv1(base.data() + 32, base.size() - 32);
+    for (int i = 0; i < 4; ++i) base[8 + i] = static_cast<uint8_t>(sum >> (8 * i));
+
+    const auto out = overlay_two_mods("/P/X.bprop",
+        R"({"id":"a","bprop_patches":{"/P/X.bprop":{"unique_key":"Name","append":{"Item":[
+            {"Name":"FromA","Speed":{"f32":1.5},"Hit":{"Signals":[{"Command":6}]}}]}}}})",
+        R"({"id":"b","bprop_patches":{"/P/X.bprop":{"unique_key":"Name","append":{"Item":[
+            {"Name":"FromA"},{"Name":"FromB"}]}}}})", base);
+    CHECK(get_u32(out, 4) == out.size() - 32);
+    CHECK(get_u32(out, 8) == ut_fnv1(out.data() + 32, out.size() - 32));
+    CHECK(get_u32(out, 36) == 2);                 // duplicate name skipped
+    CHECK(get_u32(out, 32) >> 24 == 3);           // Item, Item[0], Item[1]
+    CHECK(contains(out, "FromA") && contains(out, "FromB"));
+    std::vector<uint8_t> broken = out, x;
+    broken.back() ^= 1;
+    CHECK(!patch_bprop_lists(broken, {BpropListAppend{"Item", "", {}}}, x));  // checksum
+    CHECK(!patch_bprop_lists(out, {BpropListAppend{"Nope", "", {}}}, x));
+}
+
+// Minimal relocatable ELF: one data section, .rodata.str1.1, one global OBJECT symbol per entry of `syms`.
+struct UtSym { std::string name; uint64_t value, size; };
+struct UtRel { uint64_t offset; bool to_string; uint64_t addend; };
+static std::vector<uint8_t> make_data_elf(const std::string& sec, const std::vector<uint8_t>& data,
+                                          const std::string& strings, const std::vector<UtSym>& syms,
+                                          const std::vector<UtRel>& rels) {
+    auto put64 = [](std::vector<uint8_t>& v, uint64_t x) { for (int i = 0; i < 8; ++i) v.push_back(uint8_t(x >> (8 * i))); };
+    auto put16 = [](std::vector<uint8_t>& v, uint16_t x) { v.push_back(uint8_t(x)); v.push_back(uint8_t(x >> 8)); };
+    std::string names(1, '\0');
+    auto name = [&](const std::string& s) { uint32_t o = uint32_t(names.size()); names += s; names += '\0'; return o; };
+    std::vector<uint8_t> sym(24, 0), rela;
+    auto add_sym = [&](uint32_t n, uint8_t info, uint16_t shndx, uint64_t v, uint64_t sz) {
+        put_u32(sym, n); sym.push_back(info); sym.push_back(0); put16(sym, shndx); put64(sym, v); put64(sym, sz);
+    };
+    add_sym(0, 3, 1, 0, 0);
+    add_sym(0, 3, 2, 0, 0);
+    for (const auto& s : syms) add_sym(name(s.name), 0x11, 1, s.value, s.size);
+    for (const auto& r : rels) { put64(rela, r.offset); put64(rela, uint64_t(r.to_string ? 2 : 1) << 32 | 257); put64(rela, r.addend); }
+    const uint32_t n1 = name(sec), n2 = name(".rodata.str1.1"), n3 = name(".rela" + sec), n4 = name(".symtab"), n5 = name(".strtab");
+    std::vector<uint8_t> out(64, 0), sh(64, 0);
+    auto section = [&](uint32_t n, uint32_t type, const std::vector<uint8_t>& body, uint32_t link, uint32_t info, uint64_t align) {
+        while (out.size() % align) out.push_back(0);
+        put_u32(sh, n); put_u32(sh, type); put64(sh, 0); put64(sh, 0); put64(sh, out.size()); put64(sh, body.size());
+        put_u32(sh, link); put_u32(sh, info); put64(sh, align); put64(sh, 0);
+        out.insert(out.end(), body.begin(), body.end());
+    };
+    section(n1, 1, data, 0, 0, 8);
+    section(n2, 1, {strings.begin(), strings.end()}, 0, 0, 1);
+    section(n3, 4, rela, 4, 1, 8);
+    section(n4, 2, sym, 5, 3, 8);
+    section(n5, 3, {names.begin(), names.end()}, 0, 0, 1);
+    while (out.size() % 8) out.push_back(0);
+    const uint64_t shoff = out.size();
+    out.insert(out.end(), sh.begin(), sh.end());
+    std::memcpy(out.data(), "\x7f" "ELF\x02\x01\x01", 7);
+    out[0x10] = 1; out[0x12] = 183; out[0x34] = 64; out[0x3A] = 64; out[0x3C] = 6; out[0x3E] = 5;
+    std::memcpy(out.data() + 0x28, &shoff, 8);
+    return out;
+}
+
+static uint64_t ut_u64(const std::vector<uint8_t>& b, uint64_t o) {
+    uint64_t v = 0;
+    CHECK(o + 8 <= b.size());
+    if (o + 8 <= b.size()) std::memcpy(&v, b.data() + o, 8);
+    return v;
+}
+
+// Reads back what a loader sees: data bytes with every relocation resolved to (section, offset).
+struct UtElfView {
+    std::vector<uint8_t> data, strings;
+    std::map<uint64_t, std::pair<bool, uint64_t>> ptr;
+    std::map<std::string, std::pair<uint64_t, uint64_t>> sym;
+    explicit UtElfView(const std::vector<uint8_t>& b) {
+        const uint64_t sh = ut_u64(b, 0x28);
+        auto body = [&](int i) {
+            const uint64_t o = ut_u64(b, sh + i * 64 + 24), n = ut_u64(b, sh + i * 64 + 32);
+            return std::vector<uint8_t>(b.begin() + std::ptrdiff_t(o), b.begin() + std::ptrdiff_t(o + n));
+        };
+        data = body(1); strings = body(2);
+        const auto rela = body(3), st = body(4), names = body(5);
+        for (size_t o = 0; o < rela.size(); o += 24) {
+            CHECK(ptr.emplace(ut_u64(rela, o), std::make_pair((ut_u64(rela, o + 8) >> 32) == 2, ut_u64(rela, o + 16))).second);
+        }
+        for (size_t o = 72; o < st.size(); o += 24) {
+            sym[reinterpret_cast<const char*>(names.data() + get_u32(st, o))] = {ut_u64(st, o + 8), ut_u64(st, o + 16)};
+        }
+    }
+    std::string str(uint64_t off) const {
+        auto it = ptr.find(off);
+        return it != ptr.end() && it->second.first ? reinterpret_cast<const char*>(strings.data() + it->second.second) : "?";
+    }
+};
+
+static MaplObject ut_object(const char* name, const char* model, const char* donor) {
+    MaplObject o;
+    o.name = name;
+    o.model = model;
+    o.clone_from_model = donor;
+    return o;
+}
+
+static void test_mapl_patches_stack() {
+    // version, groups, count = 1, pad | one 56-byte transform | s_data[1] | 8 bytes behind it (s_mapInfo)
+    std::vector<uint8_t> rd(16 + 56 + 48 + 8, 0);
+    rd[0] = 7; rd[8] = 1; rd[72 + 24] = 0xFF; rd[72 + 36] = 1; rd[120] = 0x55;
+    const std::string strs = std::string("Orig") + '\0' + "Root" + '\0' + "M_A" + '\0' + "High" + '\0';
+    const auto base = make_data_elf(".rodata", rd, strs,
+        {{"_ZN5world4data9s_dataNumE", 8, 4}, {"_ZN5world4data6s_dataE", 72, 48}, {"_ZN5world4data9s_mapInfoE", 120, 8}},
+        {{16, true, 14}, {24, true, 14}, {72, true, 0}, {80, true, 5}, {88, true, 10}, {112, false, 16}});
+    const auto out = overlay_two_mods("/Map/X.mapl",
+        R"({"id":"a","mapl_patches":{"/Map/X.mapl":{"append_objects":[
+            {"name":"NewA","model":"M_B","clone_from_model":"M_A","pos":[1,2.5,-3]}]}}})",
+        R"({"id":"b","mapl_patches":{"/Map/X.mapl":{"append_objects":[
+            {"name":"Bad","model":"M_X","clone_from_model":"Missing"},
+            {"name":"NewA","model":"M_B","clone_from_model":"M_A"},
+            {"name":"NewB","model":"M_C","clone_from_model":"M_B","rot":[0,90,0]}]}}})", base);
+    const UtElfView v(out);
+    CHECK(get_u32(v.data, 8) == 3);
+    const auto arr = v.sym.at("_ZN5world4data6s_dataE");
+    CHECK(arr.second == 3 * 48);
+    const char* want[3][2] = {{"Orig", "M_A"}, {"NewA", "M_B"}, {"NewB", "M_C"}};
+    for (int i = 0; i < 3; ++i) {
+        const uint64_t o = arr.first + i * 48;
+        CHECK(v.str(o) == want[i][0] && v.str(o + 8) == "Root" && v.str(o + 16) == want[i][1]);
+        CHECK(v.data[o + 24] == 0xFF && get_u32(v.data, o + 36) == 1);
+        const uint64_t srt = v.ptr.at(o + 40).second;
+        CHECK(v.str(srt) == "High");
+        float f[9];
+        std::memcpy(f, v.data.data() + srt + 16, sizeof(f));
+        if (i == 1) CHECK(f[0] == 1.0f && f[1] == 2.5f && f[2] == -3.0f && f[6] == 1.0f);
+        if (i == 2) CHECK(f[4] == 90.0f);
+    }
+    CHECK(v.sym.at("_ZN5world4data9s_mapInfoE").first == 120 && v.data[120] == 0x55);  // neighbours stay
+    std::vector<uint8_t> x;
+    CHECK(!patch_mapl_objects(base, {ut_object("N", "M", "Missing")}, x));
+    CHECK(!patch_mapl_objects(std::vector<uint8_t>(base.begin(), base.begin() + 80), {ut_object("N", "M", "M_A")}, x));
+}
+
+static void test_voice_bank_patches_stack() {
+    // {ptr singles, 1} | group[1] | {ptr groups, 1} | single[1] | variants[1]
+    const uint64_t g = 16, gl = 576, s = 592, var = 1120;
+    std::vector<uint8_t> d(var + 528, 0);
+    d[8] = 1; d[gl + 8] = 1; d[g + 552] = 1; d[s] = 1; d[s + 32] = 2; d[s + 100] = 0x77;
+    const std::string strs = std::string("V_Abc0_Hit") + '\0' + "V_Abc0_Hit_00" + '\0' + "V_Abc0_Hurt_01" + '\0';
+    const auto base = make_data_elf(".data", d, strs,
+        {{"_ZN3snd4data15s_voiceDataListE", 0, 16}, {"_ZN3snd4data18s_seqVoiceDataListE", gl, 16}},
+        {{0, false, s}, {g + 40, true, 0}, {g + 544, false, var}, {gl, false, g}, {s + 24, true, 25}, {var + 24, true, 11}});
+    const auto out = overlay_two_mods("/S/X.elf",
+        R"({"id":"a","voice_bank_patches":{"/S/X.elf":[{"clone_from":"Abc0","name":"Xyz0"}]}})",
+        R"({"id":"b","voice_bank_patches":{"/S/X.elf":[{"clone_from":"Abc0","name":"Xyz0"},{"clone_from":"Abc0","name":"Qrs0"}]}})",
+        base);
+    const UtElfView v(out);
+    CHECK(ut_u64(v.data, 8) == 3 && ut_u64(v.data, gl + 8) == 3);
+    const uint64_t singles = v.ptr.at(0).second, groups = v.ptr.at(gl).second;
+    const char* ids[3] = {"Abc0", "Xyz0", "Qrs0"};
+    std::set<uint64_t> keys;
+    for (int i = 0; i < 3; ++i) {
+        const uint64_t so = singles + i * 528, go = groups + i * 560;
+        CHECK(v.str(so + 24) == std::string("V_") + ids[i] + "_Hurt_01" && v.data[so + 100] == 0x77);
+        CHECK(v.str(go + 40) == std::string("V_") + ids[i] + "_Hit" && ut_u64(v.data, go + 552) == 1);
+        CHECK(v.str(v.ptr.at(go + 544).second + 24) == std::string("V_") + ids[i] + "_Hit_00");
+        CHECK(keys.insert(ut_u64(v.data, so + 32)).second);
+        if (i) CHECK(ut_u64(v.data, so) != ut_u64(v.data, so + 32) && ut_u64(v.data, go) == ut_u64(v.data, go + 48));
+    }
+    std::vector<uint8_t> x;
+    CHECK(!patch_voice_bank(base, {VoiceBankClone{"None", "New0"}}, x));
+}
+
 int main() {
+    test_bfcpx_patches_stack();
+    test_bprop_patches_stack();
+    test_mapl_patches_stack();
+    test_voice_bank_patches_stack();
     test_lifted_site_table_paths();
     test_table_roundtrip();
     test_upsert_appends();

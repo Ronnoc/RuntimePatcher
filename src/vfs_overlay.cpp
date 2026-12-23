@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: MIT
 // FEFW RuntimePatcher — Universal Virtual RomFS Table Overlay Engine
 #include "fefw_foundation/vfs_overlay.h"
+#include "fefw_foundation/asset_patcher.h"
 #include "fefw_foundation/version.h"
 
 #include <cstdio>
@@ -1458,6 +1459,35 @@ std::string normalize_vpath(std::string p) {
     return p;
 }
 
+// JSON -> .bprop value. Integers are stored as raw u32, {"f32": x} as a float, arrays as counted lists. Fields named
+// in `order` come first, in that order (JSON objects do not keep theirs).
+static BpropValue json_to_bprop(const JsonVal& j, const std::vector<std::string>& order) {
+    BpropValue v;
+    if (j.is_str()) {
+        v.type = BpropValue::Type::kString;
+        v.str = j.str_val;
+    } else if (j.is_arr()) {
+        v.type = BpropValue::Type::kList;
+        for (const auto& e : j.arr_val) v.items.push_back(json_to_bprop(e, order));
+    } else if (j.is_obj()) {
+        if (const auto* f = j.get("f32"); f && f->is_num() && j.obj_val.size() == 1) {
+            const float x = static_cast<float>(f->num_val);
+            std::memcpy(&v.u32, &x, sizeof(x));
+            return v;
+        }
+        v.type = BpropValue::Type::kObject;
+        for (const auto& k : order) {
+            if (const auto* f = j.get(k)) v.fields.emplace_back(k, json_to_bprop(*f, order));
+        }
+        for (const auto& [k, f] : j.obj_val) {
+            if (std::find(order.begin(), order.end(), k) == order.end()) v.fields.emplace_back(k, json_to_bprop(f, order));
+        }
+    } else {
+        v.u32 = j.is_bool() ? (j.b_val ? 1u : 0u) : static_cast<uint32_t>(j.int_val);
+    }
+    return v;
+}
+
 struct ModTablePatch {
     std::string mod_id;
     JsonVal ops;
@@ -1490,6 +1520,11 @@ struct VfsOverlayPlan::Impl {
     std::map<std::string, std::vector<VoiceIndexPatchBlock>> voice_index_patches;
     // Zstd prefix-compressed deltas against a shared base file: target_vpath -> spec
     std::map<std::string, ZstdDeltaSpec> zstd_deltas;
+    // Structural asset patches (asset_patcher.h): vpath -> additions of every mod, in mod order
+    std::map<std::string, std::vector<std::string>> bfcpx_patches;
+    std::map<std::string, std::vector<BpropListAppend>> bprop_patches;
+    std::map<std::string, std::vector<MaplObject>> mapl_patches;
+    std::map<std::string, std::vector<VoiceBankClone>> voice_bank_patches;
     // Paths targeted by structural patchers (everything outside Stage-0 aliases/deltas).
     std::set<std::string> structural_paths;
 };
@@ -1939,6 +1974,77 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
             }
         }
 
+        // Structural asset patches: they add to the file the game would read, so several mods can share one file.
+        // "bfcpx_patches": { "/Font/X.bfcpx": { "fallback_fonts": ["__Y.bffnt"] } }
+        if (const auto* fp = m.manifest.get("bfcpx_patches"); fp && fp->is_obj()) {
+            for (const auto& [target, spec] : fp->obj_val) {
+                const auto* fonts = spec.get("fallback_fonts");
+                if (target.empty() || !fonts || !fonts->is_arr()) continue;
+                for (const auto& f : fonts->arr_val) {
+                    if (f.is_str() && !f.str_val.empty()) I.bfcpx_patches[normalize_vpath(target)].push_back(f.str_val);
+                }
+            }
+        }
+        // "bprop_patches": { "/Path/X.bprop": { "append": { "Item": [ {...} ] }, "unique_key"?: "Name",
+        //                                       "key_order"?: ["Name", ...] } }
+        if (const auto* bp = m.manifest.get("bprop_patches"); bp && bp->is_obj()) {
+            for (const auto& [target, spec] : bp->obj_val) {
+                const auto* append = spec.get("append");
+                if (target.empty() || !append || !append->is_obj()) continue;
+                std::vector<std::string> order;
+                if (const auto* ko = spec.get("key_order"); ko && ko->is_arr()) {
+                    for (const auto& k : ko->arr_val) {
+                        if (k.is_str()) order.push_back(k.str_val);
+                    }
+                }
+                for (const auto& [list, records] : append->obj_val) {
+                    if (!records.is_arr() || records.arr_val.empty()) continue;
+                    BpropListAppend ap;
+                    ap.list = list;
+                    ap.unique_key = spec.str_or("unique_key");
+                    for (const auto& r : records.arr_val) ap.records.push_back(json_to_bprop(r, order));
+                    I.bprop_patches[normalize_vpath(target)].push_back(std::move(ap));
+                }
+            }
+        }
+        // "mapl_patches": { "/Map/.../X.mapl.zst": { "append_objects": [ { "name", "model", "clone_from_model",
+        //                   "pos": [x,y,z], "rot"?: [deg], "scale"?: [1,1,1] } ] } }
+        if (const auto* mp = m.manifest.get("mapl_patches"); mp && mp->is_obj()) {
+            for (const auto& [target, spec] : mp->obj_val) {
+                const auto* objs = spec.get("append_objects");
+                if (target.empty() || !objs || !objs->is_arr()) continue;
+                for (const auto& o : objs->arr_val) {
+                    MaplObject ob;
+                    ob.name = o.str_or("name");
+                    ob.model = o.str_or("model");
+                    ob.clone_from_model = o.str_or("clone_from_model");
+                    auto vec3 = [&](const char* key, float* dst) {
+                        const auto* v = o.get(key);
+                        if (!v || !v->is_arr() || v->arr_val.size() != 3) return;
+                        for (int i = 0; i < 3; ++i) dst[i] = static_cast<float>(v->arr_val[i].num_val);
+                    };
+                    vec3("pos", ob.pos);
+                    vec3("rot", ob.rot);
+                    vec3("scale", ob.scale);
+                    if (!ob.name.empty() && !ob.model.empty() && !ob.clone_from_model.empty()) {
+                        I.mapl_patches[normalize_vpath(target)].push_back(std::move(ob));
+                    }
+                }
+            }
+        }
+        // "voice_bank_patches": { "/Sound/Data/Voice/X.elf.zst": [ { "clone_from": "Abc0", "name": "Xyz0" } ] }
+        if (const auto* vb = m.manifest.get("voice_bank_patches"); vb && vb->is_obj()) {
+            for (const auto& [target, list] : vb->obj_val) {
+                if (target.empty() || !list.is_arr()) continue;
+                for (const auto& c : list.arr_val) {
+                    VoiceBankClone vc{c.str_or("clone_from"), c.str_or("name")};
+                    if (!vc.clone_from.empty() && !vc.name.empty()) {
+                        I.voice_bank_patches[normalize_vpath(target)].push_back(std::move(vc));
+                    }
+                }
+            }
+        }
+
         collect_localization_entries(m.manifest, lang_to_job_msgs, lang_to_skill_msgs);
     }
 
@@ -1965,6 +2071,10 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
     for (const auto& kv : I.sarc_patches) add_structural(kv.first);
     for (const auto& kv : I.bntx_replace) add_structural(kv.first);
     for (const auto& kv : I.voice_index_patches) add_structural(kv.first);
+    for (const auto& kv : I.bfcpx_patches) add_structural(kv.first);
+    for (const auto& kv : I.bprop_patches) add_structural(kv.first);
+    for (const auto& kv : I.mapl_patches) add_structural(kv.first);
+    for (const auto& kv : I.voice_bank_patches) add_structural(kv.first);
     for (const auto& kv : I.file_aliases) T.insert(kv.first);
     for (const auto& kv : I.bntx_aliases) T.insert(kv.first);
     for (const auto& kv : I.zstd_deltas) T.insert(kv.first);
@@ -2278,6 +2388,29 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
             have = true;
         }
     }
+
+    // 10. structural asset patches (composite fonts, property archives, map layouts, voice banks)
+    // One entry at a time: an entry that does not fit this file is reported and skipped, the other mods' still apply.
+    auto apply_asset = [&](const auto& patches, auto patch) {
+        auto it = patches.find(vpath);
+        if (it == patches.end()) return;
+        for (const auto& entry : it->second) {
+            std::vector<uint8_t> base, patched;
+            std::string why;
+            if (!resolve_input_bytes(base)) return;
+            if (patch(base, {entry}, patched, &why)) {
+                out = std::move(patched);
+                have = true;
+            } else {
+                if (err) *err = why;
+                if (notes) notes->push_back("[WARN] " + vpath + ": patch skipped (" + why + ")");
+            }
+        }
+    };
+    apply_asset(I.bfcpx_patches, patch_bfcpx_fallback);
+    apply_asset(I.bprop_patches, patch_bprop_lists);
+    apply_asset(I.mapl_patches, patch_mapl_objects);
+    apply_asset(I.voice_bank_patches, patch_voice_bank);
     return have;
 }
 
