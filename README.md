@@ -256,7 +256,7 @@ The emulator zip's `version.json` lists the supported game versions (`game_build
 profile being published. A manual release still works: bump `VERSION` and the changelog, commit, push a `vX.Y.Z`
 tag. The Release workflow can also be run from the Actions tab (with a tag: re-publish it; without: artifact only).
 
-CI (every push and pull request): host build + unit tests on Windows, Linux and macOS; on Windows, the DLL must
+CI (every push and pull request): host build + unit tests on Windows and Linux; on Windows, the DLL must
 contain no AVX-512 code and carry its version resource; CMake and Python must compute the same version; Python tool
 tests; `tools/check_public.py` (no absolute game addresses or hard-coded `FEFW_GAME_*` values; with the optional
 `FEFW_PRIVATE_TERMS` repository secret, also a list of private names); and, for pull requests, a CHANGELOG entry.
