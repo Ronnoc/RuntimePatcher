@@ -83,7 +83,8 @@ Game addresses come from the game profile (your game files + a hooks file, or a 
      - `lower_class` / `upper_class` and `relink_progression` (patches the neighbouring vanilla rows so the
        new class appears in the promotion tree).
      - `base_stats`, `stat_modifiers`, `growths`, `weapon_exp`, `innate_skills`, `attribute_skills`,
-       `mastery_skills`, `exam` (seal, display weapon, requirements, stat minimums), `assets`
+       `mastery_skills`, `exam` (seal, display weapon, requirements, stat minimums, optional `return_seal`
+       bool for `Job.bin` col 118 `返還試験`, defaulting to `true` for `rank == 5` and `false` otherwise), `assets`
        (`clone_from` row for AssetTable clauses, `model_aid`, `icon_name`).
    - `custom_skills[]` (optional): `key` `SID_…`, `clone_from`, `timing`, `stance`, `buffs`, `arg0`, icon
      (`proto_icon` = reuse an existing icon, or `icon_texture` = file in `resources/` with `icon_clone_from` =

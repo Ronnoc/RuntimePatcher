@@ -507,7 +507,12 @@ void apply_class_manifest_to_job_table(GameTable& job_sheet, const JsonVal& mani
             std::string seal = exam->str_or("seal");
             row.values[115] = seal.empty() ? TableValue::make_null() : TableValue::make_string(seal);
             row.values[117] = TableValue::make_int(rank == 2 ? 30 : 15);
-            row.values[118] = TableValue::make_int(0);
+            int64_t return_seal = (rank == 5) ? 1 : 0;
+            if (const auto* rs = exam->get("return_seal")) {
+                if (rs->is_bool()) return_seal = rs->b_val ? 1 : 0;
+                else if (rs->is_num()) return_seal = rs->int_val ? 1 : 0;
+            }
+            row.values[118] = TableValue::make_int(return_seal);
             std::string wdisp = exam->str_or("weapon_display");
             row.values[120] = wdisp.empty() ? TableValue::make_null() : TableValue::make_string(wdisp);
             row.values[121] = TableValue::make_int(cls.int_or("system", 0));
