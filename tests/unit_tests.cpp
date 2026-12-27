@@ -3394,11 +3394,169 @@ static void test_voice_bank_patches_stack() {
     CHECK(!patch_voice_bank(base, {VoiceBankClone{"None", "New0"}}, x));
 }
 
+static void test_effect_data_patches_stack() {
+    // Build a minimal data_effect.elf matching the real section layout:
+    //   .rodata.str1.1 (sec 1), .rodata (sec 2), .data (sec 3), .rela.rodata (sec 4),
+    //   .rela.data (sec 5), .symtab (sec 6), .strtab (sec 7), .shstrtab (sec 8).
+    auto put32 = [](std::vector<uint8_t>& b, uint32_t v) {
+        for (int i = 0; i < 4; ++i) b.push_back(static_cast<uint8_t>(v >> (i * 8)));
+    };
+    auto put64 = [](std::vector<uint8_t>& b, uint64_t v) {
+        for (int i = 0; i < 8; ++i) b.push_back(static_cast<uint8_t>(v >> (i * 8)));
+    };
+    std::string strs = std::string("Eff_Base") + '\0' + "Cat_Base" + '\0' + "SE_Base" + '\0';
+    std::vector<uint8_t> ro(336 + 8, 0);
+    ro[0x78] = 1;  // category bit 0
+    uint32_t one_f = 0x3f800000u;
+    std::memcpy(ro.data() + 0xFC, &one_f, 4);
+    std::memcpy(ro.data() + 0x100, &one_f, 4);
+    std::memcpy(ro.data() + 0x104, &one_f, 4);
+    uint32_t one = 1;
+    std::memcpy(ro.data() + 336, &one, 4);      // s_dataCount = 1
+    std::memcpy(ro.data() + 340, &one, 4);      // s_categoryCount = 1
+    std::vector<uint8_t> da(8, 0);
+
+    std::vector<uint8_t> rela_ro, rela_da;
+    auto add_rel = [&](std::vector<uint8_t>& r, uint64_t off, uint32_t sym, int64_t add) {
+        put64(r, off);
+        put64(r, (static_cast<uint64_t>(sym) << 32) | 257ull);
+        put64(r, static_cast<uint64_t>(add));
+    };
+    // sym 1 = .rodata.str1.1 section sym
+    add_rel(rela_ro, 0x00, 1, 0);   // name = "Eff_Base"
+    add_rel(rela_ro, 0x08, 1, 0);   // eset = "Eff_Base"
+    add_rel(rela_ro, 0x60, 1, 18);  // se = "SE_Base"
+    add_rel(rela_da, 0x00, 1, 9);   // cat[0] = "Cat_Base"
+
+    std::string symstr(1, '\0');
+    auto add_symstr = [&](const char* s) -> uint32_t {
+        uint32_t o = static_cast<uint32_t>(symstr.size());
+        symstr.append(s);
+        symstr.push_back('\0');
+        return o;
+    };
+    std::vector<uint8_t> symtab;
+    auto add_sym = [&](uint32_t name, uint8_t info, uint16_t shndx, uint64_t val, uint64_t sz) {
+        put32(symtab, name);
+        symtab.push_back(info);
+        symtab.push_back(0);
+        symtab.push_back(static_cast<uint8_t>(shndx & 0xFF));
+        symtab.push_back(static_cast<uint8_t>(shndx >> 8));
+        put64(symtab, val);
+        put64(symtab, sz);
+    };
+    add_sym(0, 0, 0, 0, 0);                                                      // 0: null
+    add_sym(0, 3, 1, 0, 0);                                                      // 1: STT_SECTION .rodata.str1.1
+    add_sym(add_symstr("_ZN3eft4data6s_dataE"), 0x11, 2, 0, 336);                // 2
+    add_sym(add_symstr("_ZN3eft4data11s_dataCountE"), 0x11, 2, 336, 4);          // 3
+    add_sym(add_symstr("_ZN3eft4data15s_categoryCountE"), 0x11, 2, 340, 4);      // 4
+    add_sym(add_symstr("_ZN3eft4data10s_categoryE"), 0x11, 3, 0, 8);             // 5
+
+    std::string shstr(1, '\0');
+    auto add_shstr = [&](const char* s) -> uint32_t {
+        uint32_t o = static_cast<uint32_t>(shstr.size());
+        shstr.append(s);
+        shstr.push_back('\0');
+        return o;
+    };
+    struct S { uint32_t n, t, l, i; uint64_t f, al, es; std::vector<uint8_t> d; };
+    std::vector<S> secs = {
+        {0, 0, 0, 0, 0, 0, 0, {}},
+        {add_shstr(".rodata.str1.1"), 1, 0, 0, 0x32, 1, 1, std::vector<uint8_t>(strs.begin(), strs.end())},
+        {add_shstr(".rodata"), 1, 0, 0, 0x02, 8, 0, ro},
+        {add_shstr(".data"), 1, 0, 0, 0x03, 8, 0, da},
+        {add_shstr(".rela.rodata"), 4, 6, 2, 0x40, 8, 24, rela_ro},
+        {add_shstr(".rela.data"), 4, 6, 3, 0x40, 8, 24, rela_da},
+        {add_shstr(".symtab"), 2, 7, 2, 0, 8, 24, symtab},
+        {add_shstr(".strtab"), 3, 0, 0, 0, 1, 0, std::vector<uint8_t>(symstr.begin(), symstr.end())},
+        {add_shstr(".shstrtab"), 3, 0, 0, 0, 1, 0, {}},
+    };
+    secs.back().d.assign(shstr.begin(), shstr.end());
+
+    std::vector<uint8_t> base(64, 0);
+    std::memcpy(base.data(), "\x7f" "ELF\x02\x01\x01", 7);
+    base[0x10] = 1; base[0x12] = 183; base[0x14] = 1;
+    base[0x34] = 64; base[0x3A] = 64; base[0x3C] = static_cast<uint8_t>(secs.size()); base[0x3E] = 8;
+    std::vector<uint64_t> offs(secs.size(), 0);
+    for (size_t i = 1; i < secs.size(); ++i) {
+        while (base.size() % 8) base.push_back(0);
+        offs[i] = base.size();
+        base.insert(base.end(), secs[i].d.begin(), secs[i].d.end());
+    }
+    while (base.size() % 8) base.push_back(0);
+    uint64_t shoff = base.size();
+    std::memcpy(base.data() + 0x28, &shoff, 8);
+    for (size_t i = 0; i < secs.size(); ++i) {
+        put32(base, secs[i].n); put32(base, secs[i].t); put64(base, secs[i].f); put64(base, 0);
+        put64(base, offs[i]); put64(base, secs[i].d.size()); put32(base, secs[i].l); put32(base, secs[i].i);
+        put64(base, secs[i].al); put64(base, secs[i].es);
+    }
+
+    const auto out = overlay_two_mods("/Effect/Data/data_effect.elf",
+        R"({"id":"a","effect_data_patches":{"/Effect/Data/data_effect.elf":{"categories":["Cat_A"],"effects":[{"name":"Eff_A","clone_from":"Eff_Base","eset":"ESET_A","category":"Cat_A","scale":[1.5,1.5,1.5]}]}}})",
+        R"({"id":"b","effect_data_patches":{"/Effect/Data/data_effect.elf":{"effects":[{"name":"Eff_A","clone_from":"Eff_Base"},{"name":"Eff_B","clone_from":"Eff_A","category":"Cat_B","se":"SE_B"}]}}})",
+        base);
+
+    // Verify .rodata (s_data, s_dataCount, s_categoryCount) and .data (s_category)
+    auto read_u32 = [](const std::vector<uint8_t>& b, uint64_t o) -> uint32_t {
+        uint32_t val = 0;
+        std::memcpy(&val, b.data() + o, 4);
+        return val;
+    };
+    const uint64_t sh = ut_u64(out, 0x28);
+    auto sec_body = [&](int i) {
+        const uint64_t o = ut_u64(out, sh + i * 64 + 24), n = ut_u64(out, sh + i * 64 + 32);
+        return std::vector<uint8_t>(out.begin() + std::ptrdiff_t(o), out.begin() + std::ptrdiff_t(o + n));
+    };
+    const auto out_str = sec_body(1), out_ro = sec_body(2), out_da = sec_body(3);
+    const auto out_rro = sec_body(4), out_rda = sec_body(5), out_st = sec_body(6), out_sn = sec_body(7);
+    auto parse_rel = [&](const std::vector<uint8_t>& rb) {
+        std::map<uint64_t, uint64_t> m;
+        for (size_t o = 0; o < rb.size(); o += 24) CHECK(m.emplace(ut_u64(rb, o), ut_u64(rb, o + 16)).second);
+        return m;
+    };
+    const auto rro = parse_rel(out_rro), rda = parse_rel(out_rda);
+    auto str_at = [&](const std::map<uint64_t, uint64_t>& rm, uint64_t o) {
+        auto it = rm.find(o);
+        CHECK(it != rm.end());
+        return it == rm.end() ? std::string() : std::string(reinterpret_cast<const char*>(out_str.data() + it->second));
+    };
+    std::map<std::string, uint64_t> sym_val;
+    for (size_t o = 0; o < out_st.size(); o += 24) {
+        uint32_t no = read_u32(out_st, o);
+        if (no) sym_val[reinterpret_cast<const char*>(out_sn.data() + no)] = ut_u64(out_st, o + 8);
+    }
+    const uint64_t data_cnt_off = sym_val.at("_ZN3eft4data11s_dataCountE");
+    const uint64_t cat_cnt_off = sym_val.at("_ZN3eft4data15s_categoryCountE");
+    const uint64_t data_off = sym_val.at("_ZN3eft4data6s_dataE");
+    const uint64_t cat_off = sym_val.at("_ZN3eft4data10s_categoryE");
+    // Verify s_data is strictly sorted by name (binary-searched by the engine):
+    //   "Eff_A" < "Eff_B" < "Eff_Base"
+    CHECK(read_u32(out_ro, data_cnt_off) == 3);
+    CHECK(read_u32(out_ro, cat_cnt_off) == 3);
+    CHECK(str_at(rda, cat_off + 0) == "Cat_Base");
+    CHECK(str_at(rda, cat_off + 8) == "Cat_A");
+    CHECK(str_at(rda, cat_off + 16) == "Cat_B");
+    CHECK(str_at(rro, data_off + 0 * 336) == "Eff_A");
+    CHECK(str_at(rro, data_off + 0 * 336 + 8) == "ESET_A");
+    CHECK(read_u32(out_ro, data_off + 0 * 336 + 0x78) == (1u << 1));  // Cat_A = bit 1
+    CHECK(str_at(rro, data_off + 1 * 336) == "Eff_B");
+    CHECK(str_at(rro, data_off + 1 * 336 + 0x60) == "SE_B");
+    CHECK(read_u32(out_ro, data_off + 1 * 336 + 0x78) == (1u << 2));  // Cat_B = bit 2
+    CHECK(str_at(rro, data_off + 2 * 336) == "Eff_Base");
+
+    std::vector<uint8_t> x;
+    EffectDataPatch bad;
+    bad.effects.push_back(EffectDataEntry{"Eff_Bad", "NoSuchEffect", "", "", "", "", false, {1, 1, 1}});
+    CHECK(!patch_effect_data(base, {bad}, x));
+}
+
 int main() {
     test_bfcpx_patches_stack();
     test_bprop_patches_stack();
     test_mapl_patches_stack();
     test_voice_bank_patches_stack();
+    test_effect_data_patches_stack();
     test_lifted_site_table_paths();
     test_table_roundtrip();
     test_upsert_appends();

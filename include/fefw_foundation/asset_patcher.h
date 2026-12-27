@@ -60,4 +60,25 @@ struct VoiceBankClone {
 bool patch_voice_bank(const std::vector<uint8_t>& base, const std::vector<VoiceBankClone>& clones,
                       std::vector<uint8_t>& out, std::string* err = nullptr);
 
+// Effect registry (Effect/Data/data_effect.elf): appends particle categories (`.ptcl` stems) to `s_category` and
+// clones `s_data` entries under new names, optionally overriding ESET name, category bitmask, SE, flags, and scale.
+struct EffectDataEntry {
+    std::string name;        // new effect name (+0x000)
+    std::string clone_from;  // existing effect name to copy defaults from
+    std::string eset;        // optional: ESET name inside the .ptcl (+0x008); defaults to `name`
+    std::string category;    // optional: .ptcl category name; replaces the +0x078..0x0F7 category bitmask
+    std::string se;          // optional: sound effect name (+0x060)
+    std::string flags;       // optional: flags string (+0x070)
+    bool has_scale = false;
+    float scale[3] = {1.0f, 1.0f, 1.0f};  // optional: scale XYZ (+0x0FC..0x104)
+};
+
+struct EffectDataPatch {
+    std::vector<std::string> categories;
+    std::vector<EffectDataEntry> effects;
+};
+
+bool patch_effect_data(const std::vector<uint8_t>& base, const std::vector<EffectDataPatch>& patches,
+                       std::vector<uint8_t>& out, std::string* err = nullptr);
+
 }  // namespace fefw_foundation

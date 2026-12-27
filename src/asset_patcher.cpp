@@ -383,7 +383,7 @@ struct DataElf {
             }
             symbols.push_back(s);
         }
-        if (!data_sym || !str_sym) return fail(err, "ELF: missing section symbol");
+        if (!str_sym) return fail(err, "ELF: missing string section symbol");
         const Bytes& rb = sections[rela_sec].data;
         for (uint64_t o = 0; o + 24 <= rb.size(); o += 24) {
             ElfReloc r{get<uint64_t>(rb, o), get<uint64_t>(rb, o + 8), get<int64_t>(rb, o + 16)};
@@ -424,6 +424,11 @@ struct DataElf {
     }
 
     void add_reloc(uint64_t off, uint32_t sym, uint64_t to) {
+        auto it = reloc_at.find(off);
+        if (it != reloc_at.end()) {
+            relocs[it->second] = {off, static_cast<uint64_t>(sym) << 32 | kRelAbs64, static_cast<int64_t>(to)};
+            return;
+        }
         reloc_at[off] = relocs.size();
         relocs.push_back({off, static_cast<uint64_t>(sym) << 32 | kRelAbs64, static_cast<int64_t>(to)});
     }
@@ -440,8 +445,18 @@ struct DataElf {
     }
 
     // Moves [at, at+size) to the end of the data section and adds `extra` zero bytes behind it.
+    // If the array is already at the end of the section, extends it in-place without moving relocations.
     uint64_t grow_array(uint64_t at, uint64_t size, uint64_t extra) {
         Bytes& d = data();
+        if (at + size == d.size()) {
+            d.resize(d.size() + extra, 0);
+            for (auto& s : symbols) {
+                if (s.shndx == data_sec && (s.info & 15) == kSttObject && s.value == at && s.size == size) {
+                    s.size += extra;
+                }
+            }
+            return at;
+        }
         align_to(d, 8);
         const uint64_t to = d.size();
         d.resize(to + size + extra, 0);
@@ -719,6 +734,180 @@ bool patch_voice_bank(const Bytes& base, const std::vector<VoiceBankClone>& clon
         return true;
     }
     return repack(e.write(), packed, out, err);
+}
+
+// Effect/Data/data_effect.elf:
+//   .data:   eft::data::s_category[] (const char*, 8 bytes each)
+//   .rodata: eft::data::s_data[] (336 bytes each: +0x00 name, +0x08 eset, +0x60 se, +0x70 flags,
+//            +0x78..0xF7 category bitmask [1024 bits], +0xFC..0x104 float scale[3]),
+//            eft::data::s_dataCount (u32), eft::data::s_categoryCount (u32).
+bool patch_effect_data(const Bytes& base, const std::vector<EffectDataPatch>& patches, Bytes& out, std::string* err) {
+    constexpr uint64_t kEffectEntry = 336;
+    constexpr uint64_t kCatMaskOff = 0x78;
+    constexpr uint64_t kCatMaskBytes = 0x80;  // 1024 bits max
+    constexpr size_t kMaxCategories = kCatMaskBytes * 8;
+
+    Bytes raw;
+    bool packed = false;
+    if (!unpack(base, raw, packed, err)) return false;
+
+    // Pass 1: .data (s_category)
+    std::map<std::string, size_t> cat_index;
+    size_t total_cats = 0;
+    bool cats_changed = false;
+    {
+        DataElf ed;
+        if (!ed.parse(raw, ".data", err)) return false;
+        const ElfSymbol* cat_sym = ed.symbol("_ZN3eft4data10s_categoryE");
+        if (!cat_sym) return fail(err, "effect data: missing s_category");
+        const uint64_t cat_off = cat_sym->value;
+        const uint64_t n_cats = cat_sym->size / 8;
+        if (!in_range(ed.data(), cat_off, n_cats * 8)) return fail(err, "effect data: bad s_category bounds");
+        std::string s;
+        for (uint64_t i = 0; i < n_cats; ++i) {
+            if (ed.string_at(cat_off + i * 8, s)) cat_index[s] = static_cast<size_t>(i);
+        }
+
+        std::vector<std::string> new_cats;
+        auto want_cat = [&](const std::string& c) {
+            if (c.empty() || cat_index.count(c)) return;
+            cat_index[c] = static_cast<size_t>(n_cats) + new_cats.size();
+            new_cats.push_back(c);
+        };
+        for (const auto& p : patches) {
+            for (const auto& c : p.categories) want_cat(c);
+            for (const auto& e : p.effects) want_cat(e.category);
+        }
+        total_cats = static_cast<size_t>(n_cats) + new_cats.size();
+        if (total_cats > kMaxCategories) return fail(err, "effect data: category limit (1024) exceeded");
+        if (!new_cats.empty()) {
+            const uint64_t arr = ed.grow_array(cat_off, n_cats * 8, new_cats.size() * 8);
+            for (size_t k = 0; k < new_cats.size(); ++k) {
+                ed.point_to_string(arr + (n_cats + k) * 8, new_cats[k]);
+            }
+            raw = ed.write();
+            cats_changed = true;
+        }
+    }
+
+    // Pass 2: .rodata (s_data, s_dataCount, s_categoryCount)
+    bool data_changed = false;
+    {
+        DataElf er;
+        if (!er.parse(raw, ".rodata", err)) return false;
+        const ElfSymbol* data_sym = er.symbol("_ZN3eft4data6s_dataE");
+        const ElfSymbol* data_cnt_sym = er.symbol("_ZN3eft4data11s_dataCountE");
+        const ElfSymbol* cat_cnt_sym = er.symbol("_ZN3eft4data15s_categoryCountE");
+        if (!data_sym || !data_cnt_sym || !cat_cnt_sym) return fail(err, "effect data: missing s_data symbols");
+        const uint64_t data_off = data_sym->value;
+        const uint64_t data_cnt_off = data_cnt_sym->value;
+        const uint64_t cat_cnt_off = cat_cnt_sym->value;
+        const uint32_t n_data = get<uint32_t>(er.data(), data_cnt_off);
+        if (!in_range(er.data(), data_off, static_cast<uint64_t>(n_data) * kEffectEntry)) {
+            return fail(err, "effect data: bad s_data bounds");
+        }
+
+        std::map<std::string, uint64_t> name_to_idx;
+        std::string s;
+        for (uint64_t i = 0; i < n_data; ++i) {
+            if (er.string_at(data_off + i * kEffectEntry, s)) name_to_idx[s] = i;
+        }
+
+        std::vector<const EffectDataEntry*> to_add;
+        std::map<std::string, uint64_t> planned = name_to_idx;
+        for (const auto& p : patches) {
+            for (const auto& e : p.effects) {
+                if (e.name.empty() || e.clone_from.empty()) continue;
+                if (planned.count(e.name)) continue;
+                if (!planned.count(e.clone_from)) {
+                    return fail(err, "effect data: clone_from '" + e.clone_from + "' not found");
+                }
+                planned[e.name] = static_cast<uint64_t>(n_data) + to_add.size();
+                to_add.push_back(&e);
+            }
+        }
+
+        if (cats_changed) {
+            set<uint32_t>(er.data(), cat_cnt_off, static_cast<uint32_t>(total_cats));
+            data_changed = true;
+        }
+        if (!to_add.empty()) {
+            const uint64_t arr = er.grow_array(data_off, static_cast<uint64_t>(n_data) * kEffectEntry,
+                                               to_add.size() * kEffectEntry);
+            for (size_t k = 0; k < to_add.size(); ++k) {
+                const EffectDataEntry& eff = *to_add[k];
+                const uint64_t src_idx = planned[eff.clone_from];
+                const uint64_t src = arr + src_idx * kEffectEntry;
+                const uint64_t dst = arr + (n_data + k) * kEffectEntry;
+                std::memcpy(er.data().data() + dst, er.data().data() + src, kEffectEntry);
+                for (uint64_t o = 0; o < kEffectEntry; o += 8) {
+                    if (er.string_at(src + o, s)) er.point_to_string(dst + o, s);
+                }
+                er.point_to_string(dst + 0x00, eff.name);
+                er.point_to_string(dst + 0x08, eff.eset.empty() ? eff.name : eff.eset);
+                if (!eff.se.empty()) er.point_to_string(dst + 0x60, eff.se);
+                if (!eff.flags.empty()) er.point_to_string(dst + 0x70, eff.flags);
+                if (!eff.category.empty()) {
+                    const size_t cidx = cat_index[eff.category];
+                    std::memset(er.data().data() + dst + kCatMaskOff, 0, kCatMaskBytes);
+                    const uint64_t woff = dst + kCatMaskOff + (cidx / 32) * 4;
+                    set<uint32_t>(er.data(), woff, 1u << (cidx % 32));
+                }
+                if (eff.has_scale) {
+                    for (int i = 0; i < 3; ++i) {
+                        uint32_t bits = 0;
+                        std::memcpy(&bits, &eff.scale[i], sizeof(bits));
+                        set<uint32_t>(er.data(), dst + 0xFC + i * 4, bits);
+                    }
+                }
+            }
+            const uint64_t total_data = static_cast<uint64_t>(n_data) + to_add.size();
+            // eft::data::s_data is binary-searched by name at runtime: sort all entries (bytes + relocs) by +0x00 name.
+            struct SortRow {
+                std::string name;
+                uint64_t old_idx;
+            };
+            std::vector<SortRow> order;
+            order.reserve(static_cast<size_t>(total_data));
+            for (uint64_t i = 0; i < total_data; ++i) {
+                std::string nm;
+                er.string_at(arr + i * kEffectEntry, nm);
+                order.push_back({std::move(nm), i});
+            }
+            std::stable_sort(order.begin(), order.end(),
+                             [](const SortRow& a, const SortRow& b) { return a.name < b.name; });
+            std::vector<uint64_t> old_to_new(static_cast<size_t>(total_data), 0);
+            for (uint64_t ni = 0; ni < total_data; ++ni) old_to_new[static_cast<size_t>(order[ni].old_idx)] = ni;
+
+            Bytes sorted_bytes(static_cast<size_t>(total_data * kEffectEntry), 0);
+            for (uint64_t ni = 0; ni < total_data; ++ni) {
+                const uint64_t oi = order[ni].old_idx;
+                std::memcpy(sorted_bytes.data() + ni * kEffectEntry, er.data().data() + arr + oi * kEffectEntry,
+                            kEffectEntry);
+            }
+            std::memcpy(er.data().data() + arr, sorted_bytes.data(), sorted_bytes.size());
+            const uint64_t arr_end = arr + total_data * kEffectEntry;
+            for (auto& r : er.relocs) {
+                if (r.offset >= arr && r.offset < arr_end) {
+                    const uint64_t rel = r.offset - arr;
+                    const uint64_t oi = rel / kEffectEntry;
+                    const uint64_t field = rel % kEffectEntry;
+                    r.offset = arr + old_to_new[static_cast<size_t>(oi)] * kEffectEntry + field;
+                }
+            }
+            er.index_relocs();
+
+            set<uint32_t>(er.data(), data_cnt_off, static_cast<uint32_t>(total_data));
+            data_changed = true;
+        }
+        if (data_changed) raw = er.write();
+    }
+
+    if (!cats_changed && !data_changed) {
+        out = base;
+        return true;
+    }
+    return repack(std::move(raw), packed, out, err);
 }
 
 }  // namespace fefw_foundation

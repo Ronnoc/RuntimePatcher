@@ -1530,6 +1530,7 @@ struct VfsOverlayPlan::Impl {
     std::map<std::string, std::vector<BpropListAppend>> bprop_patches;
     std::map<std::string, std::vector<MaplObject>> mapl_patches;
     std::map<std::string, std::vector<VoiceBankClone>> voice_bank_patches;
+    std::map<std::string, std::vector<EffectDataPatch>> effect_data_patches;
     // Paths targeted by structural patchers (everything outside Stage-0 aliases/deltas).
     std::set<std::string> structural_paths;
 };
@@ -2049,6 +2050,40 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
                 }
             }
         }
+        // "effect_data_patches": { "/Effect/Data/data_effect.elf.zst": { "categories": [...], "effects": [...] } }
+        if (const auto* ep = m.manifest.get("effect_data_patches"); ep && ep->is_obj()) {
+            for (const auto& [target, spec] : ep->obj_val) {
+                if (target.empty() || !spec.is_obj()) continue;
+                EffectDataPatch patch;
+                if (const auto* cats = spec.get("categories"); cats && cats->is_arr()) {
+                    for (const auto& c : cats->arr_val) {
+                        if (c.is_str() && !c.str_val.empty()) patch.categories.push_back(c.str_val);
+                    }
+                }
+                if (const auto* effs = spec.get("effects"); effs && effs->is_arr()) {
+                    for (const auto& e : effs->arr_val) {
+                        if (!e.is_obj()) continue;
+                        EffectDataEntry entry;
+                        entry.name = e.str_or("name");
+                        entry.clone_from = e.str_or("clone_from");
+                        entry.eset = e.str_or("eset");
+                        entry.category = e.str_or("category");
+                        entry.se = e.str_or("se");
+                        entry.flags = e.str_or("flags");
+                        if (const auto* sc = e.get("scale"); sc && sc->is_arr() && sc->arr_val.size() == 3) {
+                            entry.has_scale = true;
+                            for (int i = 0; i < 3; ++i) entry.scale[i] = static_cast<float>(sc->arr_val[i].num_val);
+                        }
+                        if (!entry.name.empty() && !entry.clone_from.empty()) {
+                            patch.effects.push_back(std::move(entry));
+                        }
+                    }
+                }
+                if (!patch.categories.empty() || !patch.effects.empty()) {
+                    I.effect_data_patches[normalize_vpath(target)].push_back(std::move(patch));
+                }
+            }
+        }
 
         collect_localization_entries(m.manifest, lang_to_job_msgs, lang_to_skill_msgs);
     }
@@ -2080,6 +2115,7 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
     for (const auto& kv : I.bprop_patches) add_structural(kv.first);
     for (const auto& kv : I.mapl_patches) add_structural(kv.first);
     for (const auto& kv : I.voice_bank_patches) add_structural(kv.first);
+    for (const auto& kv : I.effect_data_patches) add_structural(kv.first);
     for (const auto& kv : I.file_aliases) T.insert(kv.first);
     for (const auto& kv : I.bntx_aliases) T.insert(kv.first);
     for (const auto& kv : I.zstd_deltas) T.insert(kv.first);
@@ -2416,6 +2452,7 @@ bool synthesize_vfs_file(const VfsOverlayPlan& plan,
     apply_asset(I.bprop_patches, patch_bprop_lists);
     apply_asset(I.mapl_patches, patch_mapl_objects);
     apply_asset(I.voice_bank_patches, patch_voice_bank);
+    apply_asset(I.effect_data_patches, patch_effect_data);
     return have;
 }
 
