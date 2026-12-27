@@ -9,6 +9,14 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+<!-- release: minor -->
+
+- New manifest section `effect_data_patches` extends the effect registry (`Effect/Data/data_effect.elf`) in memory:
+  it adds particle categories and clones effect entries under new names. Mods no longer have to ship a full copy of
+  the file, and several mods can extend it. Older runtimes ignore the section.
+- `classes[].exam.return_seal` sets whether a class returns its exam seal. Rank 5 classes now return it by default,
+  like the vanilla ones; set it to `false` to keep the old behaviour. Other ranks are unchanged.
+
 ## [0.8.2]
 
 - New manifest sections `bfcpx_patches`, `bprop_patches`, `mapl_patches` and `voice_bank_patches` extend composite
