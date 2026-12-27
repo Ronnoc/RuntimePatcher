@@ -9,7 +9,7 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
-<!-- release: minor -->
+## [0.9.0]
 
 - New manifest section `effect_data_patches` extends the effect registry (`Effect/Data/data_effect.elf`) in memory:
   it adds particle categories and clones effect entries under new names. Mods no longer have to ship a full copy of
