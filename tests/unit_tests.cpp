@@ -1033,6 +1033,8 @@ void test_zstd_deltas() {
     CHECK(plan_vfs_overlays({"/m"}, fs, plan, &err));
     CHECK(plan.targets("/Map/B/Terrain.bfres.zst"));
     CHECK(plan.targets("/Data/B.bin"));
+    // The PC DLL must collect these before the targets are built.
+    CHECK(plan.source_paths == (std::set<std::string>{"/Data/A.bin", "/Map/A/Terrain.bfres.zst"}));
 
     auto read_base = [&](const std::string& vp, std::vector<uint8_t>& out) {
         if (vp == "/Map/A/Terrain.bfres.zst") { out = base_zst; return true; }

@@ -39,6 +39,8 @@ struct VfsOverlayPlan {
     std::vector<std::string> runtime_warnings;
     int runtime_too_old_count = 0;
     std::set<std::string> target_paths;  // virtual paths synthesize_vfs_file() can build
+    // Files that file_aliases, bntx_aliases and zstd_deltas are built from: shipped by a mod, or the game's own.
+    std::set<std::string> source_paths;
     struct Impl;
     Impl* impl = nullptr;  // owned (no shared_ptr: the Switch runtime has no libc++ shared-count support)
     bool targets(const std::string& vpath) const;
