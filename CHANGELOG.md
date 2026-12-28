@@ -9,6 +9,8 @@ All notable changes to this project are documented here. Versions follow [Semant
 
 ## [Unreleased]
 
+## [0.9.1]
+
 - Fixed on PC: `zstd_deltas`, `file_aliases` and `bntx_aliases` can now be built from a file of the game itself, as on Switch.
   Before, only files shipped by a mod could be the source, and the target stayed empty. On PC the target's path must sort
   after the path of its source.
