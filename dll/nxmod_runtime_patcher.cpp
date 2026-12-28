@@ -51,6 +51,9 @@ const NxModApi* g_api = nullptr;
 fefw_foundation::VfsOverlayPlan* g_plan = nullptr;
 std::vector<std::string> g_overlays;  // <mod_folder>/romfs in load order (last = highest priority)
 std::deque<std::string> g_targets;    // stable storage: the user pointer of an edit is its virtual path
+// The game's own files that aliases and deltas are built from. The host has no call that reads the game's data, but it hands
+// every edited file to its editor in path order: on_source keeps these until a later file needs them.
+std::map<std::string, std::vector<uint8_t>> g_sources;
 std::atomic<size_t> g_structural_patched_count{0};
 std::atomic<size_t> g_bulk_patched_count{0};
 std::atomic<size_t> g_last_skill_rows{0};
@@ -138,6 +141,10 @@ bool host_list(const std::string& dir, std::vector<fefw_foundation::HostDirEntry
 size_t probed_skill_row_limit();
 bool reliance_patch_active();
 
+void on_source(const NxModFile* file, void* user) {
+    if (file->data) static_cast<std::vector<uint8_t>*>(user)->assign(file->data, file->data + file->size);
+}
+
 void on_edit(const NxModFile* file, void* user) {
     const std::string& vpath = *static_cast<const std::string*>(user);
     auto read_base = [&](const std::string& vp, std::vector<uint8_t>& out) {
@@ -150,7 +157,11 @@ void on_edit(const NxModFile* file, void* user) {
         for (auto it = g_overlays.rbegin(); it != g_overlays.rend(); ++it) {
             if (host_read(*it + rel, out)) return true;
         }
-        return host_read(rel.substr(1), out);
+        if (auto src = g_sources.find(rel); src != g_sources.end() && !src->second.empty()) {
+            out = src->second;
+            return true;
+        }
+        return false;
     };
     std::vector<uint8_t> out;
     std::string err;
@@ -1109,6 +1120,15 @@ NXMOD_EXPORT int nxmod_early(const NxModApi* api, const char* mod_dir) {
     }
     g_structural_patched_count.store(0, std::memory_order_relaxed);
     g_bulk_patched_count.store(0, std::memory_order_relaxed);
+    // Before the edits themselves, so that a source which is patched too is kept as the game has it.
+    for (const auto& vpath : g_plan->source_paths) {
+        const bool from_mod = std::any_of(g_overlays.begin(), g_overlays.end(), [&](const std::string& ov) {
+            return api->read_file((ov + vpath).c_str(), nullptr, 0) >= 0;
+        });
+        if (from_mod) continue;
+        std::vector<uint8_t>& bytes = g_sources[vpath];  // std::map: the address stays
+        if (!api->edit_file(vpath.c_str() + 1, &on_source, &bytes)) logf(1, "cannot read %s", vpath.c_str());
+    }
     for (const auto& vpath : g_plan->target_paths) {
         g_targets.push_back(vpath);
         if (!api->edit_file(vpath.c_str() + (vpath[0] == '/' ? 1 : 0), &on_edit, &g_targets.back())) {
@@ -1121,6 +1141,7 @@ NXMOD_EXPORT int nxmod_early(const NxModApi* api, const char* mod_dir) {
 
 // Required: a DLL without nxmod_init is unloaded.
 NXMOD_EXPORT int nxmod_init(const NxModApi* api, const char* mod_dir) {
+    g_sources.clear();  // every file is built by now
     set_settings_path_from_mod_dir(mod_dir);
     if (api) {
         if (!g_api) g_api = api;

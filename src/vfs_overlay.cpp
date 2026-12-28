@@ -1561,6 +1561,7 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
     (void)err;
     plan.applied_mods.clear();
     plan.target_paths.clear();
+    plan.source_paths.clear();
     plan.runtime_warnings.clear();
     plan.runtime_too_old_count = 0;
     delete plan.impl;
@@ -2119,6 +2120,9 @@ bool plan_vfs_overlays(const std::vector<std::string>& overlay_dirs,
     for (const auto& kv : I.file_aliases) T.insert(kv.first);
     for (const auto& kv : I.bntx_aliases) T.insert(kv.first);
     for (const auto& kv : I.zstd_deltas) T.insert(kv.first);
+    for (const auto& kv : I.file_aliases) plan.source_paths.insert(kv.second);
+    for (const auto& kv : I.bntx_aliases) plan.source_paths.insert(kv.second.source);
+    for (const auto& kv : I.zstd_deltas) plan.source_paths.insert(kv.second.base);
     return true;
 }
 
