@@ -1068,8 +1068,28 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
                     }
                 }
             }
-            bool duplicate = false;
             TableRow* duplicate_row = nullptr;
+            if (const auto* match = op.get("match_clause"); match && match->is_arr()) {
+                std::vector<std::string> want;
+                for (const auto& x : match->arr_val) if (x.is_str()) want.push_back(x.str_val);
+                for (auto& r : sheet.rows) {
+                    if (r.values.empty() || r.values[0].kind != TableValue::Kind::kArray2D) continue;
+                    for (const auto& inner : r.values[0].arr_2d) {
+                        bool ok = true;
+                        for (const auto& w : want)
+                            if (std::find_if(inner.begin(), inner.end(), [&](const TableValue& v) { return v.kind == TableValue::Kind::kString && v.str_val == w; }) == inner.end()) { ok = false; break; }
+                        if (ok) { duplicate_row = &r; break; }
+                    }
+                    if (duplicate_row) break;
+                }
+                if (duplicate_row) {
+                    if (auto it = new_vals.find(0); it != new_vals.end() && it->second.kind == TableValue::Kind::kArray2D)
+                        for (auto clause : it->second.arr_2d) duplicate_row->values[0].arr_2d.push_back(std::move(clause));
+                    for (auto& [ci, v] : new_vals) if (ci != 0) duplicate_row->values[ci] = std::move(v);
+                    continue;
+                }
+            }
+            bool duplicate = false;
             const auto* ad = op.get("allow_duplicate");
             const bool allow_dup = ad && ad->is_bool() && ad->b_val;
             const auto* rd = op.get("replace_duplicate");
