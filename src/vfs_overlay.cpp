@@ -1069,18 +1069,27 @@ void apply_generic_table_patches(std::vector<GameTable>& sheets, const JsonVal& 
                 }
             }
             bool duplicate = false;
+            TableRow* duplicate_row = nullptr;
             const auto* ad = op.get("allow_duplicate");
             const bool allow_dup = ad && ad->is_bool() && ad->b_val;
+            const auto* rd = op.get("replace_duplicate");
+            const bool replace_dup = rd && rd->is_bool() && rd->b_val;
             if (auto it = new_vals.find(0); !allow_dup && it != new_vals.end() && it->second.kind == TableValue::Kind::kArray2D) {
                 for (const auto& r : sheet.rows) {
                     if (!r.values.empty() && r.values[0].kind == TableValue::Kind::kArray2D &&
                         r.values[0].to_string() == it->second.to_string()) {
                         duplicate = true;
+                        duplicate_row = const_cast<TableRow*>(&r);
                         break;
                     }
                 }
             }
-            if (duplicate) continue;
+            if (duplicate && !replace_dup) continue;
+            if (duplicate && duplicate_row) {
+                for (auto& [ci, v] : new_vals) duplicate_row->values[ci] = std::move(v);
+                apply_column_ops_to_row(sheet, *duplicate_row, op.get("column_ops"));
+                continue;
+            }
             TableRow& row = sheet.append_row(op.str_or("key"), proto);
             for (auto& [ci, v] : new_vals) {
                 row.values[ci] = std::move(v);
